@@ -2245,6 +2245,53 @@ describe('Node Sentinel File Watcher', function() {
         }
       });
 
+    it('delivers no batch after errorCallback when more than a thousand wait for a busy thread', async function() {
+      const inPath = path.join(workDir, 'test4');
+      let errored = false;
+      let batchesBeforeError = 0;
+      let batchesAfterError = 0;
+      let watch = await nsfw(inPath, () => {
+        if (errored) batchesAfterError++;
+        else batchesBeforeError++;
+      }, {
+        debounceMS: 1,
+        errorCallback() { errored = true; }
+      });
+      try {
+        await watch.start();
+        // Writes a file about every millisecond while this thread takes none of the batches.
+        let written = 0;
+        const changeWhileBlocked = ms => {
+          const until = Date.now() + ms;
+          while (Date.now() < until) {
+            fs.writeFileSync(path.join(inPath, `busy-${written++ % 50}.file`), String(written));
+            blockThread(1);
+          }
+        };
+        // How often batches come depends on the platform and the machine (FSEvents and ReadDirectoryChangesW coalesce
+        // changes), so a first second measures it. Fewer than 1000 batches all come in one pass.
+        changeWhileBlocked(1000);
+        await sleep(DEBOUNCE * 5);
+        const batchesPerSecond = batchesBeforeError;
+        assert.ok(batchesPerSecond > 0, 'No batch came');
+        batchesBeforeError = 0;
+        // Twice as many as Node dispatches of a thread-safe function in one pass: the error reaches this thread after
+        // the first 1000, before the ones that follow.
+        changeWhileBlocked(Math.min(2000 / batchesPerSecond, 60) * 1000);
+        fs.rmSync(inPath, { recursive: true });
+        blockThread(1000);
+        await waitUntil(() => errored, { message: 'No error' });
+        await sleep(DEBOUNCE * 5);
+        // Node stopped at its limit for one pass before the error came.
+        assert.ok(batchesBeforeError >= 999,
+          `Only ${batchesBeforeError} batches came before the error, at ${batchesPerSecond} a second`);
+        assert.strictEqual(batchesAfterError, 0, `${batchesAfterError} batches came after the error`);
+      } finally {
+        await watch.stop().catch(() => {});
+        watch = null;
+      }
+    });
+
     it('counts the batches waiting for a busy thread, and no longer once delivered', async function() {
       const inPath = path.join(workDir, 'test4');
       const events = [];

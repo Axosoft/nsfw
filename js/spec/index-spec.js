@@ -535,6 +535,38 @@ describe('Node Sentinel File Watcher', function() {
       }
     });
 
+    it('reports consecutive case-only renames in order on Windows', { skip: process.platform !== 'win32' },
+      async function() {
+        const { RENAMED } = nsfw.actions;
+        const oldFile = 'round.file';
+        const newFile = 'Round.file';
+        const directories = [workDir, path.join(workDir, 'test6')];
+        for (const directory of directories) {
+          await fsp.writeFile(path.join(directory, oldFile), 'round trip');
+        }
+
+        const events = [];
+        const watch = await nsfw(workDir, batch => events.push(...batch), { debounceMS: DEBOUNCE });
+        try {
+          await watch.start();
+          for (const directory of directories) {
+            const offset = events.length;
+            const oldPath = path.join(directory, oldFile);
+            const newPath = path.join(directory, newFile);
+            fs.renameSync(oldPath, newPath);
+            fs.renameSync(newPath, oldPath);
+            await barrier(events, directory);
+
+            const renames = events.slice(offset).filter(event => event.action === RENAMED &&
+              event.directory === directory && (event.oldFile === oldFile || event.oldFile === newFile));
+            assert.deepStrictEqual(renames.map(event => [event.oldFile, event.newDirectory, event.newFile]),
+              [[oldFile, directory, newFile], [newFile, directory, oldFile]], JSON.stringify(events.slice(offset)));
+          }
+        } finally {
+          await watch.stop();
+        }
+      });
+
     it('can listen for a move event', async function() {
       const file = 'testing.file';
       const srcInPath = path.resolve(workDir, 'test4', 'src');

@@ -1,11 +1,18 @@
 # Changelog
 
-## Unreleased
+## 3.3.0
 
 ### Added
 - `errorCallback` receives typed details as its second argument. `details.reason` distinguishes a watched root
   that changed, detected event loss, and other watcher failures. The first argument and restart behavior are unchanged
   (#307).
+
+### Fixed
+- Windows ReFS reports the destination of case-only renames even when its native notifications omit the new name.
+  Consecutive case-only renames keep their source and destination paired (#305).
+- `excludedPaths` suppresses events for an exact excluded file or directory as well as events below that directory,
+  including paths created after the watcher started. Changes to an exactly excluded `.gitignore` still reload its
+  rules when `respectGitignore` is enabled (#306).
 
 ## 3.2.1
 

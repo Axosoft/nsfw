@@ -59,6 +59,7 @@ void FSEventsService::createContents(const std::string &directory, uint64_t inod
         break;
       }
       if (isExcluded(child)) {
+        if (mFilter && mFilter->isActive()) mFilter->entryChanged(current.path, name, true);
         if (S_ISLNK(file.st_mode)) mQueue->refreshExcludedLink(current.path, name);
         noteReported(child, file.st_ino);
         continue;

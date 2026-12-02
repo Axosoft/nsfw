@@ -66,6 +66,7 @@ class Watcher
     bool isExcluded(const std::wstring &fileName);
     bool matchesExcludedPath(const std::wstring &path) const;
     void refreshExcludedLink(const std::wstring &fileName);
+    void noteExcludedRules(const std::wstring &fileName, bool replaced);
 
     std::wstring getWatchedPathFromHandle();
     void checkWatchedPath();

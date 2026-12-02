@@ -645,6 +645,7 @@ static bool holdsWatchedEntries(const EntryInfo &info) {
 
 void Watcher::handleArrival(const std::wstring &fileName) {
   if (isExcluded(fileName)) {
+    noteExcludedRules(fileName, true);
     refreshExcludedLink(fileName);
     return;
   }
@@ -698,6 +699,7 @@ void Watcher::reportContents(const std::wstring &directory) {
       const std::wstring entry = relative + L"\\" + name;
       const EntryInfo info = entryInfo(data);
       if (isExcluded(entry)) {
+        noteExcludedRules(entry, true);
         if (isLink(info)) refreshExcludedLink(entry);
         continue;
       }
@@ -759,6 +761,7 @@ void Watcher::forgetOldScans() {
 void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind kind) {
   forgetScanned(fileName);
   if (isExcluded(fileName)) {
+    noteExcludedRules(fileName, true);
     refreshExcludedLink(fileName);
   } else {
     mQueue->enqueue(DELETED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", PathFilter::Kind::UNKNOWN,
@@ -767,7 +770,9 @@ void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind kind)
 }
 
 void Watcher::handleModification(const std::wstring &fileName) {
-  if (!isExcluded(fileName)) {
+  if (isExcluded(fileName)) {
+    noteExcludedRules(fileName, false);
+  } else {
     mQueue->enqueue(MODIFIED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "",
       PathFilter::Kind::UNKNOWN, reportedKindOf(GetFileAttributesW(joinPath(mPath, fileName).c_str())));
   }
@@ -779,9 +784,11 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
   const bool oldExcluded = isExcluded(oldFileName);
   const bool newExcluded = isExcluded(newFileName);
   if (oldExcluded) {
+    noteExcludedRules(oldFileName, true);
     refreshExcludedLink(oldFileName);
     handleArrival(newFileName);
   } else if (newExcluded) {
+    noteExcludedRules(newFileName, true);
     refreshExcludedLink(newFileName);
     // Moved, not removed: what arrived can still be looked up, as when the filter turns a rename into a removal.
     handleRemoval(oldFileName, reportedKindOf(GetFileAttributesW(joinPath(mPath, newFileName).data())));
@@ -808,6 +815,14 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
 
 void Watcher::refreshExcludedLink(const std::wstring &fileName) {
   mQueue->refreshExcludedLink(getUTF8Directory(fileName), getUTF8FileName(fileName));
+}
+
+void Watcher::noteExcludedRules(const std::wstring &fileName, bool replaced) {
+  if (!mFilter || !mFilter->isActive()) return;
+  const auto separator = fileName.rfind(L'\\');
+  if (!isExcluded(separator == std::wstring::npos ? L"" : fileName.substr(0, separator))) {
+    mFilter->entryChanged(getUTF8Directory(fileName), getUTF8FileName(fileName), replaced);
+  }
 }
 
 static std::size_t basenameOffset(const std::wstring &relative) {

@@ -5207,6 +5207,34 @@ describe('Node Sentinel File Watcher', function() {
         }, inPath, { respectGitignore: true });
       });
 
+      for (const replace of [false, true]) {
+        it(`reloads an exactly excluded .gitignore on ${replace ? 'rename' : 'modification'}`, async function() {
+          await makeRepository('');
+          const gitignore = path.join(inPath, '.gitignore');
+          await withWatchers(inPath, [gitignore], async ({ actual, barrier, excluded }) => {
+            await expectReported(actual, inPath, 'before.file');
+            const rules = 'muted*.file\n';
+            if (replace) {
+              const next = path.join(inPath, 'next.ignore');
+              await fsp.writeFile(next, rules);
+              await barrier();
+              await fsp.rename(next, gitignore);
+            } else {
+              await appendFile(gitignore, rules);
+            }
+            await barrier();
+            await excluded(path.join(inPath, 'muted.file'), undefined,
+              () => fsp.writeFile(path.join(inPath, 'muted.file'), 'Ignored'));
+            assert.deepStrictEqual(eventsNamed(actual.events, '.gitignore'), []);
+
+            await remove(gitignore);
+            await barrier();
+            await expectReported(actual, inPath, 'muted-after.file');
+            assert.deepStrictEqual(eventsNamed(actual.events, '.gitignore'), []);
+          }, inPath, { respectGitignore: true });
+        });
+      }
+
       it('never lets the ignore files exclude the .git directory or what it holds', async function() {
         await makeRepository('.*\n!.gitignore\nlogs/\n*.lock\n');
         const head = path.join(inPath, '.git', 'HEAD');

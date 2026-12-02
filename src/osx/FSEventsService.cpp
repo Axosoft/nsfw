@@ -182,7 +182,11 @@ void FSEventsServiceCallback(
     }
     if (eventsService->isExcluded(event.path)) {
       eventsService->noteExcluded(event);
-      continue;
+      if (!eventsService->mFilter || !eventsService->mFilter->isActive()) {
+        continue;
+      }
+      // Rules from hidden entries have to take effect at their place among the visible events.
+      event.excluded = true;
     }
     events.push_back(std::move(event));
   }
@@ -282,7 +286,7 @@ void FSEventsService::handle(std::vector<Event> events) {
   std::vector<RenameSide> sides(events.size());
   bool anyRenamed = false;
   for (size_t i = 0; i < events.size(); ++i) {
-    if ((events[i].flags & kFSEventStreamEventFlagItemRenamed) == 0) {
+    if (events[i].excluded || (events[i].flags & kFSEventStreamEventFlagItemRenamed) == 0) {
       continue;
     }
     anyRenamed = true;
@@ -313,6 +317,7 @@ void FSEventsService::handle(std::vector<Event> events) {
   // that follows them: their flags pile up anyway.
   std::unordered_map<std::string, size_t> first;
   for (size_t i = 0; i < events.size(); ++i) {
+    if (events[i].excluded) continue;
     if (sides[i].renamed) {
       auto earlier = first.find(events[i].path);
       if (earlier != first.end()) {
@@ -378,6 +383,10 @@ void FSEventsService::handle(std::vector<Event> events) {
 
   for (size_t i = 0; i < events.size(); ++i) {
     const Event &event = events[i];
+    if (event.excluded) {
+      noteExcludedRules(event.path);
+      continue;
+    }
     const RenameSide &side = sides[i];
     if (side.creationObserved && !side.repeated && !splitRenames[i] && !mRootChanged) {
       rememberMissing(event.path, event.inode, true);
@@ -648,14 +657,13 @@ void FSEventsService::depart(const Event &event, const RenameSide &side) {
   std::string destination;
   // fsgetpath() only looks on the watched path's volume.
   const bool onVolume = side.device == mDevice;
-  if (
-    event.inode != 0 && onVolume && (event.flags & kFSEventStreamEventFlagItemIsHardlink) == 0 &&
-    locate(event.inode, destination) && destination != event.path &&
-    !isExcluded(destination)
-  ) {
+  const bool located = event.inode != 0 && onVolume && (event.flags & kFSEventStreamEventFlagItemIsHardlink) == 0 &&
+    locate(event.inode, destination) && destination != event.path;
+  if (located && !isExcluded(destination)) {
     rename(event.path, destination, event.inode,
       { PathFilter::Kind::UNKNOWN, reportedKindAt(event.flags, destination) });
   } else {
+    if (located) noteExcludedRules(destination);
     remove(event.path, kindsOf(event.flags), event.inode);
   }
   if (side.exists && !side.replaced) {
@@ -883,6 +891,13 @@ void FSEventsService::noteExcluded(const Event &event) {
   } else if ((event.flags & kFSEventStreamEventFlagItemRenamed) != 0 || appearedWhileWatching(event, file)) {
     noteReported(event.path, file.st_ino);
   }
+}
+
+void FSEventsService::noteExcludedRules(const std::string &path) {
+  if (!mFilter || !mFilter->isActive()) return;
+  std::string directory, name;
+  splitFilePath(directory, name, path);
+  if (!isExcluded(directory)) mFilter->entryChanged(directory, name, true);
 }
 
 void FSEventsService::create(const std::string &path, uint64_t inode, Kinds kinds) {

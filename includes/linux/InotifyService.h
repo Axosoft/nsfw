@@ -27,6 +27,7 @@ public:
   bool isWatching();
   std::future<bool> updateExcludedPaths(const std::vector<std::string> &excludedPaths);
   void updateExcludedPatterns(const std::vector<std::string> &excludedPatterns);
+  std::future<WatchError> reloadGitignore();
 
   ~InotifyService();
 private:
@@ -61,7 +62,9 @@ private:
   void noteMove(int fromWd, const std::string &fromPath, const std::string &fromName, int toWd,
     const std::string &toPath, const std::string &toName);
   void finishFilterPass();
-  int settleFilterChange();
+  int settleFilterChange(InotifyEventLoop &loop);
+  int settleGitignoreReload(InotifyEventLoop &loop);
+  void finishGitignoreReloads(const WatchError &error);
   void applyFilter(bool include);
   void takeFilterChanges();
   void wakeForFilterChange();
@@ -81,6 +84,8 @@ private:
   std::chrono::steady_clock::time_point mLastExclusionPass;
   std::set<std::string> mPendingDirectories;
   bool mPendingAll = false;
+  std::vector<std::promise<WatchError>> mGitignoreReloads;
+  bool mReloadPassRequested = false;
   // How long the ignore files must stay unchanged before the tree drops what they ignore, and before it watches what
   // they no longer ignore, longer: a save that truncates and then writes, or a checkout that removes and then
   // creates, would otherwise have it watch everything they ignore for a moment. Each at most so long after the first

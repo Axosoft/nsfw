@@ -43,6 +43,7 @@ public:
   // is, and the move pending at the end, which the loop would only pair or give up on later. See
   // InotifyService::updateExcludedPatterns(). False when the run ended, before or meanwhile.
   bool drain();
+  bool hasPendingRename() const { return mRename.isStarted; }
 
 #ifdef NSFW_TEST_SLOW_1
   static bool failReads(int inotifyInstance);

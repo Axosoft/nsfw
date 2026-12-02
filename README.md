@@ -145,9 +145,9 @@ service using the `updateExcludedPatterns` function, which resolves with the pat
 its `.gitignore` files (including the ones above the watched directory), its `info/exclude` and the user's
 `core.excludesFile` (`~/.config/git/ignore` by default). Changes to the `.gitignore` files and to `info/exclude` below
 the watched directory apply while watching, as long as their events are watched (not when `.git` is itself excluded,
-for `info/exclude`); the other files are read when the watcher starts. As in git, a `.gitignore` that is a symlink or
-larger than 100 MB is skipped, and the ignore files never exclude a `.git` directory or anything in it. The watched
-directory is never excluded either. Outside a repository it has no effect. `excludedPatterns` take precedence over
+for `info/exclude`); the other files are read when the watcher starts or when you call `reloadGitignore()`.
+As in git, a `.gitignore` that is a symlink or larger than 100 MB is skipped, and the ignore files never exclude a
+`.git` directory or anything in it. The watched directory is never excluded either. Outside a repository it has no effect. `excludedPatterns` take precedence over
 the ignore files. Among Git's files, the nearest `.gitignore` wins, followed by parent `.gitignore` files, then
 `info/exclude`, then the user excludes file. Set when the watcher is created. Default `false`. Nested repositories
 use the outer repository's rules. A symlink to a directory counts as a directory for patterns that only match
@@ -226,6 +226,26 @@ watcher and rescan what you track. A limit below what one native read can queue 
 Linux, a full buffer on Windows) can overflow even while the thread is idle. Each event takes a few hundred bytes
 natively. Default `1000000`; a positive integer. Only for a watched directory: a watched file keeps the default, and
 recovers from an overflow on its own, see [Watching a single file](#watching-a-single-file).
+
+### Reloading Git ignore rules
+
+Call `await watcher.reloadGitignore()` on a running directory watcher with `respectGitignore: true` after changing
+ignore files, especially files outside the watched directory or under an excluded path. The call rereads cached
+`.gitignore` files and the repository and global exclude files selected when the run started. Restart the watcher
+to rediscover the repository and exclude-file paths. Create a new watcher to supply different `gitignoreConfig`
+values.
+
+The promise resolves after the refreshed rules apply and the native watcher is ready to observe changes under
+newly included directories. On Linux this includes installing the inotify watches for their existing descendants.
+Sustained filesystem activity on Linux can delay readiness while the watcher processes queued events.
+Overlapping calls can share a reconciliation pass. Reconcile your own state by scanning newly included paths after
+the promise resolves, since events that occurred while those paths were excluded may have been missed. Normal event
+delivery and debouncing continue independently of the promise.
+
+The promise rejects if the watcher is stopped or stopping, if the native watch fails or loses events before
+readiness, or if rules or watches could not be refreshed. A failed read keeps that file's last known rules. The
+watcher's `errorCallback` still reports terminal watch failures. A running directory watcher outside a recognized Git
+repository has no Git ignore rules to refresh.
 
 ## Watching a single file
 

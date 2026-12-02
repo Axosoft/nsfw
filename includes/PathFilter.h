@@ -29,7 +29,7 @@ struct FilterOptions {
 //
 // The .gitignore of a directory is read the first time a path in it is asked about, and read again when
 // entryChanged() reports a change to it. The ones above the watched path, an info/exclude outside it and the user's
-// excludes file are read once.
+// excludes file are read on start and on an explicit reload.
 //
 // Used from the watcher threads and the workers that update exclusions, so every call locks.
 class PathFilter {
@@ -107,6 +107,7 @@ public:
   // generation; true while some still can't be. A watcher that keeps answers, the Linux one, calls it now and then.
   void retryFailedReads();
   bool hasFailedReads() const { return mFailedReads; }
+  bool reloadGitignore();
 
   // The directories, relative to the watched path, whose ignore file's rules changed since the last call, or all of
   // them when a change applies everywhere: below those only can the answers have changed.
@@ -191,6 +192,7 @@ private:
   const CachedRules &rulesOf(const std::string &directory);
   std::string ignoreFileOf(const std::string &directory) const;
   void loadRepository(const GitignoreConfig &config);
+  bool refreshReads(bool all);
 
   std::atomic<bool> mActive{false};
   std::atomic<uint64_t> mGeneration{0};

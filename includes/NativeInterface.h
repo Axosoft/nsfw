@@ -31,6 +31,7 @@ public:
   bool isWatching();
   std::future<bool> updateExcludedPaths(const std::vector<std::string> &excludedPaths);
   void updateExcludedPatterns(const std::vector<std::string> &excludedPatterns);
+  std::future<WatchError> reloadGitignore();
 
 private:
   std::shared_ptr<EventQueue> mQueue;

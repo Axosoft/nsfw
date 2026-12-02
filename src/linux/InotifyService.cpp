@@ -159,7 +159,10 @@ static int sooner(int wait, int other) {
 // that couldn't be read are read again every FAILED_READ_RETRY, see PathFilter::retryFailedReads(). Returns how many
 // milliseconds to wait before asking again, -1 when nothing is left to do. Called by the event loop with event
 // handling locked, with no move pending.
-int InotifyService::settleFilterChange() {
+int InotifyService::settleFilterChange(InotifyEventLoop &loop) {
+  if (!mGitignoreReloads.empty()) {
+    return settleGitignoreReload(loop);
+  }
   const auto now = std::chrono::steady_clock::now();
   int wait = -1;
   if (mFilter->hasFailedReads()) {
@@ -194,6 +197,61 @@ int InotifyService::settleFilterChange() {
   }
   const auto nextExclusion = std::max(excludeAt, mLastExclusionPass + EXCLUSION_QUIET_PERIOD);
   return sooner(wait, millisecondsUntil(mExcludedGeneration == generation ? includeAt : nextExclusion, now));
+}
+
+int InotifyService::settleGitignoreReload(InotifyEventLoop &loop) {
+  if (mFilter->hasFailedReads()) {
+    finishGitignoreReloads({"Could not reload Git ignore rules"});
+    return 0;
+  }
+
+  if (mFilter->generation() != mCommittedGeneration) {
+    applyFilter(true);
+    mReloadPassRequested = false;
+  } else if (mReloadPassRequested) {
+    mTree->includeFiltered();
+    finishFilterPass();
+    mReloadPassRequested = false;
+  }
+
+  if (!loop.drain()) {
+    finishGitignoreReloads(mQueue->overflowed() ? EVENT_QUEUE_OVERFLOW : mTree->getError());
+    return -1;
+  }
+  if (!loop.hasPendingRename() && mTree->hasPendingFilterWork() && mTree->getQueuedBytes() == 0) {
+    mTree->resumeFound();
+    retryWatches();
+    revalidateLinks();
+  }
+  if (!mTree->filterScanError().empty()) {
+    finishGitignoreReloads({mTree->filterScanError()});
+    return 0;
+  }
+  if (mFilter->generation() != mCommittedGeneration || mFilter->hasFailedReads()) return 0;
+  mTree->forgetIncompleteScans();
+  if (loop.hasPendingRename() || mTree->hasPendingFilterWork()) return 50;
+  // Handling the bounded drain can itself scan a directory that queues another creation or an overflow.
+  // Let the loop read the tail before acknowledging readiness, releasing the event lock between turns.
+  if (mTree->getQueuedBytes() != 0) return 0;
+#ifdef NSFW_TEST_SLOW_1
+  if (mTree->testHoldFilterReload()) return 50;
+#endif
+
+  if (mQueue->overflowed()) {
+    finishGitignoreReloads(EVENT_QUEUE_OVERFLOW);
+  } else {
+    finishGitignoreReloads(mTree->getError());
+  }
+  return -1;
+}
+
+void InotifyService::finishGitignoreReloads(const WatchError &error) {
+  if (mGitignoreReloads.empty()) return;
+  for (auto &completion : mGitignoreReloads) completion.set_value(error);
+  mGitignoreReloads.clear();
+  mReloadPassRequested = false;
+  mTree->endFilterReload();
+  mQueue->wake(EventQueue::WAKE_RELOAD);
 }
 
 void InotifyService::takeFilterChanges() {
@@ -480,6 +538,25 @@ std::future<bool> InotifyService::updateExcludedPaths(const std::vector<std::str
   mEventLoop->wakeForEntryRetry();
   wakeForFilterChange();
   return completion;
+}
+
+std::future<WatchError> InotifyService::reloadGitignore() {
+  std::promise<WatchError> completion;
+  auto future = completion.get_future();
+  auto lock = mEventLoop->lockEventHandling();
+  if (!mEventLoop->drain()) {
+    completion.set_value(mQueue->overflowed() ? EVENT_QUEUE_OVERFLOW : getError());
+  } else if (!mFilter->reloadGitignore()) {
+    completion.set_value({"Could not reload Git ignore rules"});
+    wakeForFilterChange();
+  } else {
+    const bool first = mGitignoreReloads.empty();
+    mGitignoreReloads.push_back(std::move(completion));
+    if (first) mTree->beginFilterReload();
+    mReloadPassRequested = true;
+    mEventLoop->wake();
+  }
+  return future;
 }
 
 void InotifyService::updateExcludedPatterns(const std::vector<std::string> &excludedPatterns) {

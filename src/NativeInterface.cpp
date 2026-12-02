@@ -88,3 +88,24 @@ void NativeInterface::updateExcludedPatterns(const std::vector<std::string> &exc
   mFilter->commitPatterns();
 #endif
 }
+
+std::future<WatchError> NativeInterface::reloadGitignore() {
+#if defined(__linux__) || defined(__FreeBSD__)
+  return mNativeInterface->reloadGitignore();
+#else
+  std::promise<WatchError> completion;
+  auto future = completion.get_future();
+  mNativeInterface->flush();
+  const bool refreshed = mFilter->reloadGitignore();
+  if (hasErrored()) {
+    completion.set_value(getError());
+  } else if (mQueue->overflowed()) {
+    completion.set_value(EVENT_QUEUE_OVERFLOW);
+  } else if (!refreshed) {
+    completion.set_value({"Could not reload Git ignore rules"});
+  } else {
+    completion.set_value({});
+  }
+  return future;
+#endif
+}

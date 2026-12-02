@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <thread>
 
 namespace {
@@ -33,12 +34,19 @@ struct NSFW::EventDelivery {
   DeliveryCount count;
 };
 
-struct NSFW::ErrorDelivery {
+struct NSFW::RunDelivery {
+  struct Reload {
+    Napi::Promise::Deferred deferred;
+    uint64_t jobId;
+  };
   WatchError error;
   NSFW *watcher;
   uint64_t runId;
+  std::optional<Reload> reload;
   DeliveryCount count;
 };
+
+static const WatchError RELOAD_STOPPED = {"Cannot reload Git ignore rules on a stopped or stopping watcher"};
 
 // One run of the watcher, from a successful start() until stop(), a watcher error or teardown. It owns the native interface, the
 // delivery thread and the thread-safe functions that thread calls, so a run is created and destroyed as one unit. The
@@ -51,7 +59,7 @@ class NSFW::Run {
       std::shared_ptr<EventQueue> queue,
       uint32_t debounceMS,
       EventCallback eventCallback,
-      ErrorCallback errorCallback,
+      RunCallback runCallback,
       NSFW *watcher,
       uint64_t runId
     ):
@@ -59,7 +67,7 @@ class NSFW::Run {
       mQueue(queue),
       mDebounceMS(debounceMS),
       mEventCallback(eventCallback),
-      mErrorCallback(errorCallback),
+      mRunCallback(runCallback),
       mWatcher(watcher),
       mRunId(runId)
     {
@@ -85,18 +93,34 @@ class NSFW::Run {
       mInterface->updateExcludedPatterns(excludedPatterns);
     }
 
+    WatchError reloadGitignore(Napi::Promise::Deferred deferred, uint64_t jobId) {
+      std::lock_guard<std::mutex> lock(mLock);
+      if (!mTerminalError.message.empty()) return mTerminalError;
+      mReloads.push_back({{deferred, jobId}, mInterface->reloadGitignore()});
+      mQueue->wake(EventQueue::WAKE_RELOAD);
+      return {};
+    }
+
   private:
     void deliver();
     bool reportError();
     void deliverEvents(std::shared_ptr<EventBatch> batch);
+    void deliverReloads(const WatchError &terminalError = {});
+    void deliverRunResult(WatchError error, std::optional<RunDelivery::Reload> reload = std::nullopt);
 
     std::unique_ptr<NativeInterface> mInterface;
     std::shared_ptr<EventQueue> mQueue;
     uint32_t mDebounceMS;
     EventCallback mEventCallback;
-    ErrorCallback mErrorCallback;
-    // Guards mInterface.
+    RunCallback mRunCallback;
+    // Guards mInterface, mReloads and mTerminalError.
     std::mutex mLock;
+    struct PendingReload {
+      RunDelivery::Reload request;
+      std::future<WatchError> completion;
+    };
+    std::vector<PendingReload> mReloads;
+    WatchError mTerminalError;
     std::thread mThread;
     NSFW *mWatcher;
     uint64_t mRunId;
@@ -124,7 +148,8 @@ void NSFW::Run::deliver() {
   Clock::time_point quietUntil = Clock::time_point::min();
   for (;;) {
     if (woken & EventQueue::WAKE_STOP) break;
-    if ((woken & EventQueue::WAKE_ERROR) && reportError()) break;
+    if ((woken & (EventQueue::WAKE_ERROR | EventQueue::WAKE_RELOAD)) && reportError()) break;
+    if (woken & EventQueue::WAKE_RELOAD) deliverReloads();
     eventsPending = eventsPending || (woken & EventQueue::WAKE_EVENTS);
     // A flush wake is only a hint: the queue tells whether one is still due.
     if (eventsPending && (Clock::now() >= quietUntil || ((woken & EventQueue::WAKE_FLUSH) && mQueue->flushDue()))) {
@@ -138,13 +163,15 @@ void NSFW::Run::deliver() {
         quietUntil = Clock::now() + std::chrono::milliseconds(mDebounceMS);
       }
     }
+    constexpr unsigned runWakes = EventQueue::WAKE_STOP | EventQueue::WAKE_ERROR | EventQueue::WAKE_RELOAD;
     woken = eventsPending
-      ? mQueue->waitForWake(EventQueue::WAKE_STOP | EventQueue::WAKE_ERROR | EventQueue::WAKE_FLUSH, quietUntil)
-      : mQueue->waitForWake(EventQueue::WAKE_STOP | EventQueue::WAKE_ERROR | EventQueue::WAKE_EVENTS);
+      ? mQueue->waitForWake(runWakes | EventQueue::WAKE_FLUSH, quietUntil)
+      : mQueue->waitForWake(runWakes | EventQueue::WAKE_EVENTS);
   }
 
+  deliverReloads(RELOAD_STOPPED);
   // Once released, and their queued calls delivered, the callbacks stop keeping the event loop alive.
-  mErrorCallback.Release();
+  mRunCallback.Release();
   mEventCallback.Release();
 }
 
@@ -156,14 +183,32 @@ bool NSFW::Run::reportError() {
     if (mInterface->hasErrored()) {
       error = mInterface->getError();
     } else if (mQueue->overflowed()) {
-      error = { "Event queue exceeded maxQueuedEvents, events were lost", WatchErrorReason::EVENTS_LOST };
+      error = EVENT_QUEUE_OVERFLOW;
     } else {
       return false;
     }
   }
-  auto delivery = std::unique_ptr<ErrorDelivery>(new ErrorDelivery{ std::move(error), mWatcher, mRunId, {} });
-  if (mErrorCallback.NonBlockingCall(delivery.get()) == napi_ok) delivery.release();
+  deliverRunResult(error);
+  deliverReloads(error);
   return true;
+}
+
+void NSFW::Run::deliverRunResult(WatchError error, std::optional<RunDelivery::Reload> reload) {
+  auto delivery = std::unique_ptr<RunDelivery>(new RunDelivery{ std::move(error), mWatcher, mRunId, reload, {} });
+  if (mRunCallback.NonBlockingCall(delivery.get()) == napi_ok) delivery.release();
+}
+
+void NSFW::Run::deliverReloads(const WatchError &terminalError) {
+  std::lock_guard<std::mutex> lock(mLock);
+  if (mTerminalError.message.empty()) mTerminalError = terminalError;
+  for (auto i = mReloads.begin(); i != mReloads.end();) {
+    if (mTerminalError.message.empty() && i->completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      ++i;
+      continue;
+    }
+    deliverRunResult(mTerminalError.message.empty() ? i->completion.get() : mTerminalError, i->request);
+    i = mReloads.erase(i);
+  }
 }
 
 static const char *watchErrorReasonName(WatchErrorReason reason) {
@@ -175,10 +220,23 @@ static const char *watchErrorReasonName(WatchErrorReason reason) {
   return "backend-error";
 }
 
-void NSFW::callErrorJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, ErrorDelivery *deliveryRaw) {
-  std::unique_ptr<ErrorDelivery> delivery(deliveryRaw);
+void NSFW::callRunJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, RunDelivery *deliveryRaw) {
+  std::unique_ptr<RunDelivery> delivery(deliveryRaw);
   // Torn down: the environment's cleanup hook has already stopped the run.
   if (static_cast<napi_env>(env) == nullptr) return;
+  if (delivery->reload) {
+    const auto &reload = *delivery->reload;
+    const WatchError &error = delivery->error;
+    if (!error.message.empty()) {
+      reload.deferred.Reject(Napi::Error::New(env, error.message).Value());
+    } else if (delivery->watcher->mStopThroughJobId > reload.jobId ||
+      delivery->watcher->mRetiredRunId >= delivery->runId) {
+      reload.deferred.Reject(Napi::Error::New(env, RELOAD_STOPPED.message).Value());
+    } else {
+      reload.deferred.Resolve(env.Undefined());
+    }
+    return;
+  }
   bool stopped = delivery->watcher->stopRun(delivery->runId);
   delivery->watcher->resolveRetiredUpdates();
   if (!stopped) return;
@@ -523,7 +581,7 @@ NSFW::StartWorker::StartWorker(Napi::Env env, NSFW *nsfw):
   mEventCallback = EventCallback::New(env, self.Get(EVENT_CALLBACK_KEY).As<Napi::Function>(), "nsfw", 0, 1);
   try {
     uint64_t runId = mRunId;
-    mErrorCallback = ErrorCallback::New(
+    mRunCallback = RunCallback::New(
       env, self.Get(ERROR_CALLBACK_KEY).As<Napi::Function>(), "nsfw", 0, 1, nullptr,
       [nsfw, runId](Napi::Env, void *, std::nullptr_t *) {
         nsfw->stopRun(runId);
@@ -543,7 +601,7 @@ NSFW::StartWorker::StartWorker(Napi::Env env, NSFW *nsfw):
 NSFW::StartWorker::~StartWorker() {
   // Not handed to a run: the watcher did not start.
   if (mStatus != STARTED) {
-    mErrorCallback.Release();
+    mRunCallback.Release();
     mEventCallback.Release();
   }
 }
@@ -582,7 +640,7 @@ void NSFW::StartWorker::Execute() {
       mNSFW->mQueue,
       mNSFW->mDebounceMS,
       mEventCallback,
-      mErrorCallback,
+      mRunCallback,
       mNSFW,
       mRunId
     ));
@@ -819,6 +877,24 @@ Napi::Value NSFW::UpdateExcludedPatterns(const Napi::CallbackInfo &info) {
   return (new UpdateExcludedPatternsWorker(info.Env(), info, this))->RunJob();
 }
 
+void NSFW::ReloadGitignoreWorker::Execute() {
+  if (!mNSFW->mRecursive || !mNSFW->mFilterOptions.respectGitignore) {
+    SetError("Reloading Git ignore rules requires a directory watcher with respectGitignore enabled");
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mNSFW->mRunLock);
+  if (!mNSFW->mRun || mNSFW->mStopThroughJobId > mJobId) {
+    SetError(RELOAD_STOPPED.message);
+    return;
+  }
+  const WatchError error = mNSFW->mRun->reloadGitignore(mDeferred, mJobId);
+  if (!error.message.empty()) SetError(error.message);
+}
+
+Napi::Value NSFW::ReloadGitignore(const Napi::CallbackInfo &info) {
+  return (new ReloadGitignoreWorker(info.Env(), this))->RunJob();
+}
+
 // A stop can run before the yielding update's OnOK. Retirement is remembered by run, so its
 // promise can settle on the main thread even if a later run has already started.
 void NSFW::resolveRetiredUpdates() {
@@ -882,7 +958,8 @@ Napi::Object NSFW::Init(Napi::Env env, Napi::Object exports) {
     InstanceMethod("getExcludedPaths", &NSFW::GetExcludedPaths),
     InstanceMethod("updateExcludedPaths", &NSFW::UpdateExcludedPaths),
     InstanceMethod("getExcludedPatterns", &NSFW::GetExcludedPatterns),
-    InstanceMethod("updateExcludedPatterns", &NSFW::UpdateExcludedPatterns)
+    InstanceMethod("updateExcludedPatterns", &NSFW::UpdateExcludedPatterns),
+    InstanceMethod("reloadGitignore", &NSFW::ReloadGitignore)
   });
 
   if (gcEnabled) {

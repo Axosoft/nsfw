@@ -75,6 +75,8 @@ async function watch(): Promise<void> {
   await watcher.resume();
   const paths: string[] = await watcher.updateExcludedPaths(await watcher.getExcludedPaths());
   const patterns: string[] = await watcher.updateExcludedPatterns(await watcher.getExcludedPatterns());
+  const reloaded: Promise<void> = watcher.reloadGitignore();
+  await reloaded;
   void [paths, patterns];
   const { stop } = watcher;
   await stop();

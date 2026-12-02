@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.4.0
+
+### Added
+- Directory watchers with `respectGitignore` accept a typed `gitignoreConfig` option for the checkout's
+  effective case setting and repository and global exclude file paths (#310).
+- `reloadGitignore()` refreshes the ignore rules of a running directory watcher and resolves when it is
+  ready to observe changes under newly included directories. On Linux this includes installing watches
+  for their existing descendants (#311).
+
 ## 3.3.0
 
 ### Added

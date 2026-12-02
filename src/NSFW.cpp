@@ -34,7 +34,7 @@ struct NSFW::EventDelivery {
 };
 
 struct NSFW::ErrorDelivery {
-  std::string error;
+  WatchError error;
   NSFW *watcher;
   uint64_t runId;
   DeliveryCount count;
@@ -150,13 +150,13 @@ void NSFW::Run::deliver() {
 
 // Whether the watcher has failed or the queue overflowed, which ends the run.
 bool NSFW::Run::reportError() {
-  std::string error;
+  WatchError error;
   {
     std::lock_guard<std::mutex> lock(mLock);
     if (mInterface->hasErrored()) {
       error = mInterface->getError();
     } else if (mQueue->overflowed()) {
-      error = "Event queue exceeded maxQueuedEvents, events were lost";
+      error = { "Event queue exceeded maxQueuedEvents, events were lost", WatchErrorReason::EVENTS_LOST };
     } else {
       return false;
     }
@@ -166,6 +166,15 @@ bool NSFW::Run::reportError() {
   return true;
 }
 
+static const char *watchErrorReasonName(WatchErrorReason reason) {
+  switch (reason) {
+    case WatchErrorReason::ROOT_CHANGED: return "root-changed";
+    case WatchErrorReason::EVENTS_LOST: return "events-lost";
+    case WatchErrorReason::BACKEND_ERROR: return "backend-error";
+  }
+  return "backend-error";
+}
+
 void NSFW::callErrorJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, ErrorDelivery *deliveryRaw) {
   std::unique_ptr<ErrorDelivery> delivery(deliveryRaw);
   // Torn down: the environment's cleanup hook has already stopped the run.
@@ -173,8 +182,10 @@ void NSFW::callErrorJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t 
   bool stopped = delivery->watcher->stopRun(delivery->runId);
   delivery->watcher->resolveRetiredUpdates();
   if (!stopped) return;
-  Napi::Value jsError = Napi::Error::New(env, delivery->error).Value();
-  jsCallback.Call({ jsError });
+  Napi::Value jsError = Napi::Error::New(env, delivery->error.message).Value();
+  Napi::Object details = Napi::Object::New(env);
+  details.Set("reason", watchErrorReasonName(delivery->error.reason));
+  jsCallback.Call({ jsError, details });
 }
 
 void NSFW::Run::deliverEvents(std::shared_ptr<EventBatch> batch) {

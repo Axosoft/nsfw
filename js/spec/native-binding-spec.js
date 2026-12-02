@@ -82,6 +82,34 @@ describe('Native binding', function() {
     assert.strictEqual(addon.getAllocatedInstanceCount(), 1);
   });
 
+  it('adds a generic reason when a native binding only supplies the error', async function() {
+    const Native = nsfw._native;
+    const error = new Error('Legacy failure');
+    let receiver;
+    let report;
+    class LegacyAddon extends Native {
+      constructor(watchPath, callback, options) {
+        super(watchPath, callback, options);
+        receiver = this;
+        report = () => options.errorCallback.call(this, error);
+      }
+    }
+
+    const calls = [];
+    const errorCallback = Object.assign(function(value, details) {
+      calls.push({ value, details, receiver: this });
+    }, { call: undefined });
+    await nsfw(directory, () => {}, {
+      nativeBinding: LegacyAddon,
+      errorCallback
+    });
+    report();
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].value, error);
+    assert.deepStrictEqual(calls[0].details, { reason: 'backend-error' });
+    assert.strictEqual(calls[0].receiver, receiver);
+  });
+
   it('loads the addon from NSFW_NATIVE_BINDING', async function() {
     const file = copyBinary('environment');
     process.env.NSFW_NATIVE_BINDING = file;

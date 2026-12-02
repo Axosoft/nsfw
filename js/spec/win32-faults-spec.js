@@ -22,7 +22,7 @@ describe('Windows read buffers', function() {
     const errors = [];
     const watcher = await nsfw(watchPath, batch => events.push(...batch), {
       debounceMS: 50,
-      errorCallback: error => errors.push(error)
+      errorCallback: (error, details) => errors.push({ error, details })
     });
     watchers.push(watcher);
     await watcher.start();
@@ -33,7 +33,7 @@ describe('Windows read buffers', function() {
     const file = `created-${Date.now()}.file`;
     await fsp.writeFile(path.join(directory, file), 'created');
     await waitForEvent(events, event => event.file === file,
-      `creation of ${file} (errors ${JSON.stringify(errors.map(String))})`);
+      `creation of ${file} (errors ${JSON.stringify(errors.map(({ error }) => String(error)))})`);
     assert.deepStrictEqual(errors, []);
   }
 
@@ -81,7 +81,21 @@ describe('Windows read buffers', function() {
     // The first read gets it and the next ones fail, which may drop its event.
     await fsp.writeFile(path.join(directory, 'created.file'), 'created');
     await waitUntil(() => errors.length > 0, { message: 'No error reported' });
-    assert.match(String(errors[0]), /Service shutdown unexpectedly: .*\(Windows error 87\)/);
+    const { error, details } = errors[0];
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /Service shutdown unexpectedly: .*\(Windows error 87\)/);
+    assert.deepStrictEqual(details, { reason: 'backend-error' });
+  });
+
+  it('reports the loss of events when the system could not record all the changes', async function() {
+    process.env.NSFW_TEST_READ_FAULT = 'later-overflow';
+    const { errors } = await watch(directory);
+    await fsp.writeFile(path.join(directory, 'created.file'), 'created');
+    await waitUntil(() => errors.length > 0, { message: 'No error reported' });
+    const { error, details } = errors[0];
+    assert.ok(error instanceof Error);
+    assert.strictEqual(error.message, 'Buffer filled up and service needs a restart');
+    assert.deepStrictEqual(details, { reason: 'events-lost' });
   });
 
   it('releases the larger buffer after shrinking it', async function() {

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `errorCallback` receives typed details as its second argument. `details.reason` distinguishes a watched root
+  that changed, detected event loss, and other watcher failures. The first argument and restart behavior are unchanged
+  (#307).
+
 ## 3.2.1
 
 ### Fixed

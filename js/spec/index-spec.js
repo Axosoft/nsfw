@@ -1263,15 +1263,20 @@ describe('Node Sentinel File Watcher', function() {
 
     it('tells errorCallback once that its directory can\'t be watched again, and keeps trying', async function() {
       const { nativeBinding, control } = failingBinding();
-      const { watch, events, errors } = await watchFile(filePath(), { nativeBinding });
+      const errors = [];
+      const { watch, events } = await watchFile(filePath(), {
+        nativeBinding,
+        errorCallback: (error, details) => errors.push({ error, details })
+      });
       try {
         await watch.start();
         control.startFailures = 2;
         await control.fail();
         await waitUntil(() => control.starts === 4, { message: 'Not watched again' });
         await modified(events);
-        assert.deepStrictEqual(errors.map(error => error.message),
-          ['NSFW was unable to start watching that directory.']);
+        assert.strictEqual(errors.length, 1);
+        assert.strictEqual(errors[0].error.message, 'NSFW was unable to start watching that directory.');
+        assert.deepStrictEqual(errors[0].details, { reason: 'backend-error' });
       } finally {
         await watch.stop();
       }
@@ -2139,30 +2144,39 @@ describe('Node Sentinel File Watcher', function() {
       ]);
     });
 
-    it('Report error on rename watched folder', async function() {
-      const inPath = path.join(workDir, 'test4');
-      const renamed = path.join(workDir, 'test4_renamed');
-      let errorOk = false;
-      let watch = await nsfw(
-        inPath,
-        () => { },
-        {
-          errorCallback: (error) => {
-            errorOk = error.message === 'Service shutdown: root path changed (renamed or deleted)';
-          }
-        }
-      );
-      try {
-        await watch.start();
-        await fsp.rename(inPath, renamed);
-        await waitUntil(() => errorOk, { message: 'No shutdown error' });
-      } finally {
+    for (const [operation, change] of [
+      ['deleting', directory => remove(directory)],
+      ['renaming', directory => fsp.rename(directory, directory + '_renamed')]
+    ]) {
+      it(`reports root-changed after ${operation} the root and keeps another watcher alive`, async function() {
+        const inPath = path.join(workDir, 'test4');
+        const otherPath = path.join(workDir, 'test5');
+        const errors = [];
+        const otherErrors = [];
+        const otherEvents = [];
+        const watch = await nsfw(inPath, () => {}, {
+          debounceMS: DEBOUNCE,
+          errorCallback: (error, details) => errors.push({ error, details })
+        });
+        const other = await nsfw(otherPath, events => otherEvents.push(...events), {
+          debounceMS: DEBOUNCE,
+          errorCallback: (error, details) => otherErrors.push({ error, details })
+        });
         try {
-          await watch.stop();
-        } catch (err) { /* do nothing */ }
-        watch = null;
-      }
-    });
+          await Promise.all([watch.start(), other.start()]);
+          await change(inPath);
+          await waitUntil(() => errors.length > 0, { message: 'No root shutdown error' });
+          assert.ok(errors[0].error instanceof Error);
+          assert.deepStrictEqual(errors[0].details, { reason: 'root-changed' });
+          await assert.rejects(watch.stop(), /not running/);
+          await barrier(otherEvents, otherPath);
+          assert.strictEqual(errors.length, 1);
+          assert.deepStrictEqual(otherErrors, []);
+        } finally {
+          await Promise.allSettled([watch.stop(), other.stop()]);
+        }
+      });
+    }
 
     const QUEUE_OVERFLOW = 'Event queue exceeded maxQueuedEvents, events were lost';
 
@@ -2243,13 +2257,15 @@ describe('Node Sentinel File Watcher', function() {
       let watch = await nsfw(inPath, batch => events.push(...batch), {
         debounceMS: DEBOUNCE,
         maxQueuedEvents: 20,
-        errorCallback(error) { errors.push(error); }
+        errorCallback(error, details) { errors.push({ error, details }); }
       });
       try {
         await watch.start();
         changeWhileBusy(inPath, 'burst', 200);
         await waitUntil(() => errors.length > 0, { message: 'No overflow error' });
-        assert.deepStrictEqual(errors.map(error => error.message), [QUEUE_OVERFLOW]);
+        assert.ok(errors[0].error instanceof Error);
+        assert.strictEqual(errors[0].error.message, QUEUE_OVERFLOW);
+        assert.deepStrictEqual(errors[0].details, { reason: 'events-lost' });
         // The thread was busy all along: the overflow dropped every batch with the run.
         assert.deepStrictEqual(events, []);
         await assert.rejects(watch.stop(), /not running/);

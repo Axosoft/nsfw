@@ -72,7 +72,29 @@ return nsfw(
 - debounceMS: delays notifications emitted by the library. Default 500 ms. It is the only spacing between two
 deliveries of events: since 3.1.0 there is no implicit 50 ms tick, so set it to 50 to keep at least 50 ms between them.
 Only events that fill half of the room `maxQueuedEvents` leaves before it ends are delivered at once.
-- errorCallback(errors): the library will call this callback when an error happens. For a watched directory,
+- `errorCallback(error, details)`: receives the same `Error` as before. Callbacks that only take `error` still work.
+Use `details.reason` to decide how to respond without matching the message:
+
+  | Reason | Meaning |
+  | --- | --- |
+  | `'root-changed'` | The watched directory was deleted, moved, or replaced, including when an ancestor was moved. |
+  | `'events-lost'` | The system or nsfw detected that some changes could not be delivered. Restart the watcher and rescan what you track. |
+  | `'backend-error'` | Another watcher failure occurred. Check the error for diagnostics. An older native addon that gives no reason also uses this value. |
+
+  The TypeScript declarations export `nsfw.WatchErrorDetails` and `nsfw.WatchErrorReason`. The latter is the
+  union of the three strings above. For example:
+
+  ```ts
+  import nsfw = require('nsfw');
+
+  function onError(error: Error, { reason }: nsfw.WatchErrorDetails): void {
+    console.error(reason, error.message);
+  }
+
+  const options: Partial<nsfw.Options> = { errorCallback: onError };
+  ```
+
+For a watched directory,
 on Linux that includes an overflow of the inotify event queue (`fs.inotify.max_queued_events`), which means events
 were lost: restart the watcher and rescan what you track.
 It also includes the watched directory being renamed or deleted, a directory above it included
@@ -209,8 +231,9 @@ Unlike a watched directory, a watched file outlives its directory, as the poller
   `MODIFIED` when its size, times, device or inode differ from the last look the watcher took, when it started or last
   recovered. As events may have been lost, a
   change already reported may be reported again as `MODIFIED`.
-- `errorCallback` only gets an error when the directory is there but can't be watched again, as when no inotify watch
-  is left: once until the directory is watched again, while the watcher keeps trying. Without an `errorCallback`,
+- `errorCallback` gets an error with reason `'backend-error'` only when the directory is there but can't be watched
+  again, as when no inotify watch is left. It reports this once until the directory is watched again, while the watcher
+  keeps trying. Without an `errorCallback`,
   nothing is thrown. `start()` rejects when the directory is there but can't be watched.
 
 ## Callback Argument

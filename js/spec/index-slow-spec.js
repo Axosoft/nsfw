@@ -95,14 +95,15 @@ describe('Node Sentinel File Watcher (slow)', function() {
     const errored = new Promise(resolve => { resolveError = resolve; });
     const events = [];
     const watch = await nsfw(watchPath, batch => events.push(...batch),
-      { debounceMS: DEBOUNCE, errorCallback: resolveError, ...options });
+      { debounceMS: DEBOUNCE, errorCallback: (error, details) => resolveError({ error, details }), ...options });
     return { watch, errored, events };
   }
 
-  async function expectError(errored, timeout) {
-    const error = await Promise.race([errored, sleep(timeout).then(() => null)]);
-    assert.ok(error instanceof Error, `errorCallback was not called within ${timeout} ms`);
-    return error.message;
+  async function expectError(errored, timeout, reason) {
+    const result = await Promise.race([errored, sleep(timeout).then(() => null)]);
+    assert.ok(result?.error instanceof Error, `errorCallback was not called within ${timeout} ms`);
+    assert.deepStrictEqual(result.details, { reason });
+    return result.error.message;
   }
 
   // The slow build has test hooks in the Linux backend, triggered by files with these names in the watched directory.
@@ -134,7 +135,10 @@ describe('Node Sentinel File Watcher (slow)', function() {
         overflowWhileHeld(maxQueuedEvents);
         touch('nsfw-test-release-event-loop');
 
-        assert.strictEqual(await expectError(errored, 30000), 'Inotify event queue overflowed, events were lost');
+        assert.strictEqual(
+          await expectError(errored, 30000, 'events-lost'),
+          'Inotify event queue overflowed, events were lost'
+        );
         await assert.rejects(watch.stop(), /not running/);
       } finally {
         // Lets stop() through if the flood threw while the event loop was held.
@@ -154,7 +158,7 @@ describe('Node Sentinel File Watcher (slow)', function() {
         await remove(workDir);
 
         assert.strictEqual(
-          await expectError(errored, 30000),
+          await expectError(errored, 30000, 'root-changed'),
           'Service shutdown: root path changed (renamed or deleted)'
         );
         await assert.rejects(watch.stop(), /not running/);
@@ -169,7 +173,8 @@ describe('Node Sentinel File Watcher (slow)', function() {
         await watch.start();
         touch('nsfw-test-fail-read');
 
-        assert.strictEqual(await expectError(errored, 10000), 'Inotify read failed: Bad file descriptor');
+        const message = await expectError(errored, 10000, 'backend-error');
+        assert.strictEqual(message, 'Inotify read failed: Bad file descriptor');
         await assert.rejects(watch.stop(), /not running/);
       } finally {
         await watch.stop().catch(() => {});
@@ -185,7 +190,8 @@ describe('Node Sentinel File Watcher (slow)', function() {
       try {
         await watch.start();
 
-        assert.strictEqual(await expectError(errored, 10000), 'Inotify read failed: Bad file descriptor');
+        const message = await expectError(errored, 10000, 'backend-error');
+        assert.strictEqual(message, 'Inotify read failed: Bad file descriptor');
         await assert.rejects(watch.stop(), /not running/);
       } finally {
         await watch.stop().catch(() => {});
@@ -247,7 +253,7 @@ describe('Node Sentinel File Watcher (slow)', function() {
 
     // The events injected come before the one of file, so an error they caused would come by then, or soon after.
     async function expectNoError(errored, events, file) {
-      const failed = errored.then(error => error.message);
+      const failed = errored.then(({ error }) => error.message);
       const reported = eventually(() => events.some(event => event.file === file), { timeout: 10000 });
       assert.strictEqual(await Promise.race([failed, reported]), true, `no event for ${file}, or an error`);
       assert.strictEqual(await Promise.race([failed, sleep(DEBOUNCE * 5).then(() => null)]), null);
@@ -258,7 +264,7 @@ describe('Node Sentinel File Watcher (slow)', function() {
       try {
         await watch.start();
         touch(file);
-        assert.strictEqual(await expectError(errored, 10000), message);
+        assert.strictEqual(await expectError(errored, 10000, 'events-lost'), message);
         await assert.rejects(watch.stop(), /not running/);
       } finally {
         await watch.stop().catch(() => {});
@@ -327,7 +333,7 @@ describe('Node Sentinel File Watcher (slow)', function() {
       const events = [];
       const watch = new nsfw._native(workDir, batch => events.push(...batch), {
         debounceMS: DEBOUNCE,
-        errorCallback: resolveError,
+        errorCallback: (error, details) => resolveError({ error, details }),
         excludedPaths: [],
         excludedPatterns: ['/*', `!/${name}`, `/${name}/*`],
         respectGitignore: false,
@@ -357,7 +363,7 @@ describe('Node Sentinel File Watcher (slow)', function() {
       try {
         await watch.start();
         touch('nsfw-test-coalesce-events');
-        assert.strictEqual(await expectError(errored, 10000), coalesced);
+        assert.strictEqual(await expectError(errored, 10000, 'events-lost'), coalesced);
       } finally {
         await watch.stop().catch(() => {});
       }

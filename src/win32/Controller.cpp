@@ -33,12 +33,12 @@ Controller::~Controller() {
   mWatcher.reset();
 }
 
-std::string Controller::getError() {
+WatchError Controller::getError() {
   return mWatcher->getError();
 }
 
 bool Controller::hasErrored() {
-  return !mWatcher->getError().empty();
+  return !mWatcher->getError().message.empty();
 }
 
 bool Controller::isWatching() {

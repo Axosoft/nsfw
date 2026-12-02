@@ -6,8 +6,11 @@ type Implementation = nsfw.NSFW;
 interface NativeBinding {
   // recursive: internal, false only reports the entries of watchPath itself, and follows no symlink. Defaults to true.
   new (watchPath: string, eventCallback: EventCallback,
-    options: Required<Omit<nsfw.Options, 'nativeBinding' | 'maxQueuedEvents'>> &
-      { recursive?: boolean; maxQueuedEvents?: number }): Implementation;
+    options: Required<Omit<nsfw.Options, 'nativeBinding' | 'maxQueuedEvents' | 'errorCallback'>> & {
+      recursive?: boolean;
+      maxQueuedEvents?: number;
+      errorCallback: (error: unknown, details?: nsfw.WatchErrorDetails) => void;
+    }): Implementation;
   getAllocatedInstanceCount?: () => number;
 }
 
@@ -290,7 +293,7 @@ const unchanged = (before: Stats | undefined, after: Stats): boolean => before !
 // the watcher of the directory fails, as when the directory is renamed or removed, the file's state is looked at once,
 // and the directory is looked for once a second, without any inotify watch, until it can be watched again.
 async function createFileWatcher(NSFW: NativeBinding, watchedFile: string, reportedPath: string,
-  eventCallback: EventCallback, errorCallback: ((error: unknown) => void) | undefined, debounceMS: number,
+  eventCallback: EventCallback, errorCallback: nsfw.Options['errorCallback'], debounceMS: number,
   excludedPaths: string[], isExcluded: (value: string) => boolean,
   excludedPatterns: string[]): Promise<Implementation> {
   // Writes through a symlink notify the directory of the file it leads to. Elsewhere canonical paths are real already.
@@ -515,7 +518,7 @@ async function createFileWatcher(NSFW: NativeBinding, watchedFile: string, repor
           // The directory is back but can't be watched, say for want of inotify watches: told once, and tried again.
           if (!current.rearmErrorDelivered && errorCallback) {
             current.rearmErrorDelivered = true;
-            uncaught(() => errorCallback?.(error));
+            uncaught(() => errorCallback?.(error, { reason: 'backend-error' }));
           }
         }
         if (live(current)) scheduleDirectoryCheck(current);
@@ -679,7 +682,8 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   }
   const NSFW = await resolveBinding(nativeBinding);
 
-  const errorCallback = _errorCallback || ((nsfwError: unknown) => { throw nsfwError; });
+  const errorCallback: NonNullable<nsfw.Options['errorCallback']> =
+    _errorCallback || ((nsfwError: unknown) => { throw nsfwError; });
 
   if (!path.isAbsolute(watchPath)) {
     throw new Error('Path to watch must be an absolute path.');
@@ -710,7 +714,11 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
     implementation = new NSFW(context.watchPath, callback,
       {
         debounceMS,
-        errorCallback,
+        errorCallback: typeof errorCallback === 'function'
+          ? function (this: unknown, error: unknown, details?: nsfw.WatchErrorDetails): void {
+            Reflect.apply(errorCallback, this, [error, details ?? { reason: 'backend-error' }]);
+          }
+          : errorCallback,
         excludedPaths: effectivePaths,
         excludedPatterns: [...excludedPatterns],
         respectGitignore,
@@ -890,12 +898,18 @@ namespace nsfw {
     file: string;
   }
 
+  export type WatchErrorReason = 'root-changed' | 'events-lost' | 'backend-error';
+
+  export interface WatchErrorDetails {
+    readonly reason: WatchErrorReason;
+  }
+
   export interface Options {
     /** time in milliseconds to debounce the event callback */
     debounceMS?: number;
-    /** callback to fire in the case of errors */
+    /** Reports a watch error. The second argument classifies its cause. */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    errorCallback?: (err: any) => void;
+    errorCallback?: (err: any, details: WatchErrorDetails) => void;
     /**
      * absolute paths inside the watched path to be excluded; the ones outside it are ignored
      * @deprecated Use `excludedPatterns` instead: `/build` excludes `build` in the watched directory.

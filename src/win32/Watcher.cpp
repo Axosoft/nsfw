@@ -99,6 +99,7 @@ static constexpr DWORD SPLIT_READ_WAIT_MS = 10;
 // deadline, which the timers' resolution, about 16 ms, can put off.
 static constexpr DWORD FLUSH_READS_WAIT_MS = 3 * SPLIT_READ_WAIT_MS;
 static constexpr DWORD FLUSH_RENAME_WAIT_MS = 20 * SPLIT_READ_WAIT_MS;
+static constexpr char ROOT_CHANGED_MESSAGE[] = "Service shutdown: root path changed (renamed or deleted)";
 
 // What the entry itself is, see Event::kind: the attributes of a symlink or a junction are its own, and one that leads
 // to a directory has the directory attribute. The system doesn't tell what a removed entry was.
@@ -130,6 +131,21 @@ static std::string describeError(const std::string &message, DWORD errorCode) {
     result += filterpaths::fromWide(description) + " ";
   }
   return result + "(Windows error " + std::to_string(errorCode) + ")";
+}
+
+static bool isMissingPathError(DWORD error) {
+  return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DELETE_PENDING;
+}
+
+static bool isDeletePending(HANDLE handle) {
+  FILE_STANDARD_INFO info;
+  return GetFileInformationByHandleEx(handle, FileStandardInfo, &info, sizeof(info)) && info.DeletePending;
+}
+
+static WatchErrorReason pathFailureReason(DWORD error, HANDLE handle) {
+  return isMissingPathError(error) || isDeletePending(handle)
+    ? WatchErrorReason::ROOT_CHANGED
+    : WatchErrorReason::BACKEND_ERROR;
 }
 
 Watcher::Watcher(std::shared_ptr<EventQueue> queue, const std::wstring &path,
@@ -234,7 +250,7 @@ void Watcher::openParent() {
 
 bool Watcher::hasError() {
   std::lock_guard<std::mutex> lock(mErrorMutex);
-  return !mError.empty();
+  return !mError.message.empty();
 }
 
 #ifdef NSFW_TEST_FAULTS_1
@@ -251,13 +267,15 @@ Watcher::TestFault Watcher::readTestFault() {
     return TestFault::NETWORK_ASYNC;
   } else if (fault == L"later-async") {
     return TestFault::LATER_ASYNC;
+  } else if (fault == L"later-overflow") {
+    return TestFault::LATER_OVERFLOW;
   }
   return TestFault::NONE;
 }
 
 // True when the read fails as mTestFault says, with the error the call gives.
 bool Watcher::injectReadFault(DWORD &error) {
-  const bool fails = mTestFault == TestFault::LATER_ASYNC
+  const bool fails = mTestFault == TestFault::LATER_ASYNC || mTestFault == TestFault::LATER_OVERFLOW
     ? mTestReads++ > 0
     : mTestFault != TestFault::NONE && mBufferSize > NETWORK_BUFFER_SIZE;
   if (!fails) {
@@ -269,7 +287,10 @@ bool Watcher::injectReadFault(DWORD &error) {
   }
   // On this thread, as a completion routine would run.
   QueueUserAPC([](__in ULONG_PTR self) {
-    reinterpret_cast<Watcher*>(self)->eventCallback(ERROR_INVALID_PARAMETER, 0);
+    auto watcher = reinterpret_cast<Watcher*>(self);
+    watcher->eventCallback(watcher->mTestFault == TestFault::LATER_OVERFLOW
+      ? ERROR_NOTIFY_ENUM_DIR
+      : ERROR_INVALID_PARAMETER, 0);
   }, GetCurrentThread(), (ULONG_PTR)this);
   error = ERROR_SUCCESS;
   return true;
@@ -289,6 +310,11 @@ bool Watcher::retryWithNetworkBuffer(DWORD error) {
   return true;
 }
 
+WatchErrorReason Watcher::readFailureReason(DWORD error) {
+  std::lock_guard<std::mutex> lock(mHandleMutex);
+  return pathFailureReason(error, mDirectoryHandle);
+}
+
 bool Watcher::pollDirectoryChanges() {
   if (!isRunning()) {
     return false;
@@ -299,7 +325,10 @@ bool Watcher::pollDirectoryChanges() {
     return !hasError();
   }
   if (error != ERROR_SUCCESS) {
-    setError(describeError("Service shutdown unexpectedly", error));
+    const auto reason = error == ERROR_NOTIFY_ENUM_DIR
+      ? WatchErrorReason::EVENTS_LOST
+      : readFailureReason(error);
+    setError(describeError("Service shutdown unexpectedly", error), reason);
     return false;
   }
   return true;
@@ -368,16 +397,20 @@ HANDLE Watcher::openDirectory(const std::wstring &path) {
 void Watcher::reopenWathedFolder() {
   {
     std::lock_guard<std::mutex> lock(mHandleMutex);
+    const bool deletePending = isDeletePending(mDirectoryHandle);
     CancelIo(mDirectoryHandle);
     CloseHandle(mDirectoryHandle);
     mDirectoryHandle = openDirectory(mPath);
     if (mDirectoryHandle == INVALID_HANDLE_VALUE) {
       const DWORD openError = GetLastError();
-      if(GetFileAttributesW(mWatchedPath.data()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND) {
-        setError("Service shutdown: root path changed (renamed or deleted)");
-      } else {
-        setError(describeError("Service shutdown unexpectedly", openError));
-      }
+      const auto reason = deletePending || isMissingPathError(openError)
+        ? WatchErrorReason::ROOT_CHANGED
+        : WatchErrorReason::BACKEND_ERROR;
+      // Older callbacks received a diagnostic based on the saved NT path.
+      const bool reportedAsRootChange =
+        GetFileAttributesW(mWatchedPath.data()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND;
+      setError(reportedAsRootChange ? ROOT_CHANGED_MESSAGE : describeError("Service shutdown unexpectedly", openError),
+        reason);
       return;
     }
   }
@@ -456,7 +489,7 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
         }
       }
     } else if (errorCode == ERROR_NOTIFY_ENUM_DIR) {
-      setError("Buffer filled up and service needs a restart");
+      setError("Buffer filled up and service needs a restart", WatchErrorReason::EVENTS_LOST);
     } else if (retryWithNetworkBuffer(errorCode)) {
       // Read again.
     } else if (errorCode == ERROR_ACCESS_DENIED) {
@@ -465,7 +498,7 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
       // So the code will reopen the watched folder to release the handler and it will try to open it again
       reopenWathedFolder();
     } else {
-      setError(describeError("Service shutdown unexpectedly", errorCode));
+      setError(describeError("Service shutdown unexpectedly", errorCode), readFailureReason(errorCode));
     }
     return;
   }
@@ -980,22 +1013,27 @@ void Watcher::releaseRemoval() {
   }
 }
 
-void Watcher::setError(const std::string &error) {
+void Watcher::setError(const std::string &message, WatchErrorReason reason) {
   {
     std::lock_guard<std::mutex> lock(mErrorMutex);
-    mError = error;
+    mError = {message, reason};
   }
   mQueue->wake(EventQueue::WAKE_ERROR);
 }
 
-std::string Watcher::getError() {
+WatchError Watcher::getError() {
   if (!isRunning()) {
-    return "Failed to start watcher";
+    return {"Failed to start watcher"};
   }
 
-  if (mError.empty()) {
-    checkWatchedPath();
+  {
+    std::lock_guard<std::mutex> lock(mErrorMutex);
+    if (!mError.message.empty()) {
+      return mError;
+    }
   }
+
+  checkWatchedPath();
 
   std::lock_guard<std::mutex> lock(mErrorMutex);
   return mError;
@@ -1008,13 +1046,17 @@ std::wstring Watcher::getWatchedPathFromHandle() {
   }
   DWORD pathLen = GetFinalPathNameByHandleW(mDirectoryHandle, NULL, 0, VOLUME_NAME_NT);
   if (pathLen == 0) {
-    setError("Service shutdown: root path changed (renamed or deleted)");
+    setError(ROOT_CHANGED_MESSAGE, pathFailureReason(GetLastError(), mDirectoryHandle));
     return std::wstring();
   }
 
   WCHAR* path = new WCHAR[pathLen];
-  if (GetFinalPathNameByHandleW(mDirectoryHandle, path, pathLen, VOLUME_NAME_NT) != pathLen - 1) {
-    setError("Service shutdown: root path changed (renamed or deleted)");
+  const DWORD actualLength = GetFinalPathNameByHandleW(mDirectoryHandle, path, pathLen, VOLUME_NAME_NT);
+  if (actualLength == 0 || actualLength != pathLen - 1) {
+    const auto reason = actualLength == 0
+      ? pathFailureReason(GetLastError(), mDirectoryHandle)
+      : WatchErrorReason::ROOT_CHANGED;
+    setError(ROOT_CHANGED_MESSAGE, reason);
     delete[] path;
     return std::wstring();
   }
@@ -1027,7 +1069,7 @@ std::wstring Watcher::getWatchedPathFromHandle() {
 void Watcher::checkWatchedPath() {
   std::wstring path = getWatchedPathFromHandle();
   if (!path.empty() && path.compare(mWatchedPath) != 0) {
-    setError("Service shutdown: root path changed (renamed or deleted)");
+    setError(ROOT_CHANGED_MESSAGE, WatchErrorReason::ROOT_CHANGED);
   }
 }
 

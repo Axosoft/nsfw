@@ -48,7 +48,7 @@ void InotifyEventLoop::wake() {
   do {
     sent = write(mWakePipe[1], "1", 1);
   } while (sent == -1 && errno == EINTR);
-  if (sent == -1 && errno != EAGAIN) mInotifyService->setError("Cannot wake inotify reader");
+  if (sent == -1 && errno != EAGAIN) mInotifyService->setError({"Cannot wake inotify reader"});
 }
 
 // A move whose IN_MOVED_TO didn't come: the entry most likely went somewhere that isn't watched (outside the watched
@@ -70,7 +70,7 @@ void InotifyEventLoop::abandonRename() {
 
 // Reads the next events into buffer, with event handling locked, so they are handled in the order they were queued
 // whichever thread reads them, see drain(). Their size, 0 if none are queued, -1 when the run ends, with error set.
-ssize_t InotifyEventLoop::readBuffer(char *buffer, std::string &error) {
+ssize_t InotifyEventLoop::readBuffer(char *buffer, WatchError &error) {
   ssize_t bytesRead;
   do {
     bytesRead = read(mInotifyInstance, buffer, BUFFER_SIZE);
@@ -79,7 +79,7 @@ ssize_t InotifyEventLoop::readBuffer(char *buffer, std::string &error) {
     return 0;
   }
   if (bytesRead <= 0) {
-    error = readErrorMessage(bytesRead, errno);
+    error = {readErrorMessage(bytesRead, errno)};
     return -1;
   }
   return bytesRead;
@@ -87,7 +87,7 @@ ssize_t InotifyEventLoop::readBuffer(char *buffer, std::string &error) {
 
 // Handles a read, with event handling locked. eventsRead: what it takes from the queue, less what removeDroppedWatch()
 // puts back. False when the run ends, with error set unless the tree errored or the queue overflowed.
-bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &eventsRead, std::string &error) {
+bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &eventsRead, WatchError &error) {
   inotify_event *event = NULL;
   bool isDirectoryEvent = false, isDirectoryRemoval = false;
   InotifyService *inotifyService = mInotifyService;
@@ -171,7 +171,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     // events that follow, so the tree may be missing directories and the watcher can't be trusted anymore. Check it
     // first, so it never completes a pending rename or reaches a handler.
     if (event->mask & (uint32_t)IN_Q_OVERFLOW) {
-      error = "Inotify event queue overflowed, events were lost";
+      error = {"Inotify event queue overflowed, events were lost", WatchErrorReason::EVENTS_LOST};
       break;
     }
     // So did the queue JavaScript takes events from: the delivery thread reports it, and the run ends without the
@@ -253,7 +253,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
       inotifyService->removeDirectory(event->wd);
     }
   } while((position += sizeof(struct inotify_event) + event->len) < bytesRead);
-  if (!error.empty() || inotifyService->mQueue->overflowed()) {
+  if (!error.message.empty() || inotifyService->mQueue->overflowed()) {
     // The run is about to end with this error, or the queue's overflow, and the events still queued are discarded,
     // so a pending rename is dropped instead of being reported as a removal.
     return false;
@@ -289,8 +289,8 @@ int InotifyEventLoop::waitForEvents(int timeout) {
 }
 
 // Ends the run, with error, if any, whichever thread finds it: the loop stops at its next turn.
-void InotifyEventLoop::endRun(const std::string &error) {
-  if (!error.empty()) mInotifyService->setError(error);
+void InotifyEventLoop::endRun(const WatchError &error) {
+  if (!error.message.empty()) mInotifyService->setError(error);
   mEnded = true;
   wake();
 }
@@ -298,7 +298,7 @@ void InotifyEventLoop::endRun(const std::string &error) {
 // Reads and handles the next events, with event handling locked: their size, 0 if none are queued, -1 when the run
 // ended. loopLock: the loop's, which a test hook lets go of meanwhile, see pauseAfterRead().
 ssize_t InotifyEventLoop::readEvents(char *buffer, std::unique_lock<std::mutex> *loopLock) {
-  std::string error;
+  WatchError error;
   ssize_t bytesRead = readBuffer(buffer, error);
   if (bytesRead == 0) {
     return 0;
@@ -342,7 +342,7 @@ bool InotifyEventLoop::drain() {
   // Not under a path that leads elsewhere now: the run ends with the error hasErrored() records, and the events queued
   // with it, see work().
   if (mInotifyService->mTree->hasErrored()) {
-    endRun("");
+    endRun({});
     return false;
   }
   char buffer[BUFFER_SIZE];
@@ -375,7 +375,7 @@ void InotifyEventLoop::work() {
   InotifyService *inotifyService = mInotifyService;
 
   mLoopingSemaphore.signal();
-  std::string error;
+  WatchError error;
   auto nextRetry = std::chrono::steady_clock::now();
   for (;;) {
     // The run ends with the overflow, whichever thread queued the event that caused it: nothing more to watch for it.
@@ -419,7 +419,7 @@ void InotifyEventLoop::work() {
     int ready = poll(inputs, 2, timeout);
     if (ready == -1 && errno == EINTR) continue;
     if (ready == -1) {
-      error = readErrorMessage(-1, errno);
+      error = {readErrorMessage(-1, errno)};
       // So a drain doesn't read past the end of the run, see drain().
       auto lock = lockEventHandling();
       mEnded = true;
@@ -454,7 +454,7 @@ void InotifyEventLoop::work() {
   // errorCallback and stops the watcher. isStarted() stays true, see its declaration.
   auto lock = lockEventHandling();
   mEnded = true;
-  if (!error.empty()) inotifyService->setError(error);
+  if (!error.message.empty()) inotifyService->setError(error);
   inotifyService->mTree->cancelFound();
 }
 

@@ -32,7 +32,9 @@ struct DirectoryListing {
 };
 }
 
-static const char *const ROOT_CHANGED_ERROR = "Service shutdown: root path changed (renamed or deleted)";
+static const WatchError ROOT_CHANGED_ERROR = {
+  "Service shutdown: root path changed (renamed or deleted)", WatchErrorReason::ROOT_CHANGED
+};
 
 #ifdef __linux__
 static constexpr bool PHYSICAL_DIRECTORY_EXCLUSIONS = true;
@@ -73,7 +75,6 @@ static void eraseFromIndex(Index &index, const typename Index::key_type &key,
 
 InotifyTree::InotifyTree(int inotifyInstance, std::string path, const std::vector<std::string> &excludedPaths,
   std::shared_ptr<PathFilter> filter, std::function<void()> errorRecorded, LinkFound linkFound):
-  mError(""),
   mErrorRecorded(std::move(errorRecorded)),
   mInotifyInstance(inotifyInstance),
   mRoot(NULL),
@@ -152,18 +153,13 @@ InotifyTree::InotifyTree(int inotifyInstance, std::string path, const std::vecto
 
 // By identity, not only existence: a directory above the watched path that is renamed, with another one put in its
 // place that holds the same path, has the path lead elsewhere without any event in the tree.
-bool InotifyTree::leadsToWatchedDirectory() {
-  struct stat file;
-  return stat(mWatchedPath.c_str(), &file) == 0 &&
-    file.st_dev == mWatchedDirectory.first && file.st_ino == mWatchedDirectory.second;
-}
-
-bool InotifyTree::isWatchedPathGone() {
+InotifyTree::WatchedPathStatus InotifyTree::watchedPathStatus() const {
   struct stat file;
   if (stat(mWatchedPath.c_str(), &file) != 0) {
-    return errno == ENOENT || errno == ENOTDIR;
+    return errno == ENOENT || errno == ENOTDIR ? WatchedPathStatus::CHANGED : WatchedPathStatus::UNAVAILABLE;
   }
-  return file.st_dev != mWatchedDirectory.first || file.st_ino != mWatchedDirectory.second;
+  return file.st_dev == mWatchedDirectory.first && file.st_ino == mWatchedDirectory.second
+    ? WatchedPathStatus::SAME_DIRECTORY : WatchedPathStatus::CHANGED;
 }
 
 void InotifyTree::addDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent) {
@@ -184,12 +180,12 @@ void InotifyTree::addNodeReferenceByWD(int wd, InotifyNode *node) {
   mInotifyNodeByWatchDescriptor[wd] = node;
 }
 
-std::string InotifyTree::getError() {
+WatchError InotifyTree::getError() {
   // A watched path that is gone, or leads to another directory, explains the failure better than what was recorded
   // first: restarting won't help, and an overflow may have dropped the root's own deletion events. Only when it's
   // really so, though: a stat() that fails for another reason (permissions, a network filesystem hiccup) mustn't hide
   // the recorded cause.
-  if (isWatchedPathGone()) {
+  if (watchedPathStatus() == WatchedPathStatus::CHANGED) {
     return ROOT_CHANGED_ERROR;
   }
 
@@ -232,15 +228,16 @@ bool InotifyTree::isRootExcluded() const {
 bool InotifyTree::hasErrored() {
   {
     std::lock_guard<std::mutex> lock(mErrorMutex);
-    if (!mError.empty()) return true;
+    if (!mError.message.empty()) return true;
   }
 
   // stat() outside the lock, so a slow filesystem doesn't hold up the other threads' error checks.
-  if (leadsToWatchedDirectory()) {
+  const auto status = watchedPathStatus();
+  if (status == WatchedPathStatus::SAME_DIRECTORY) {
     return false;
   }
 
-  setError(ROOT_CHANGED_ERROR);
+  setError(status == WatchedPathStatus::CHANGED ? ROOT_CHANGED_ERROR : WatchError{ROOT_CHANGED_ERROR.message});
   return true;
 }
 
@@ -319,7 +316,7 @@ int InotifyTree::getQueuedBytes() {
     ready = poll(&queued, 1, 0);
   } while (ready == -1 && errno == EINTR);
   if (ready < 0 || (queued.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-    setError("Cannot inspect inotify event queue");
+    setError({"Cannot inspect inotify event queue"});
   }
   return ready == 0 ? 0 : INT_MAX;
 }
@@ -990,14 +987,14 @@ void InotifyTree::rescanIncomplete(InotifyNode *moved, EmitCreatedEvent emitCrea
   }
 }
 
-void InotifyTree::setError(const std::string &error) {
+void InotifyTree::setError(const WatchError &error) {
   bool first;
   {
     std::lock_guard<std::mutex> lock(mErrorMutex);
     // Errors are terminal and the delivery thread reports only one, so the first is kept: it's the cause, and the ones
     // after it tend to come from the same failure (say, the queue overflowing in the mkdir flood that hit the watch
     // limit). getError() still reports a watched path that is gone over it.
-    first = mError.empty();
+    first = mError.message.empty();
     if (first) {
       mError = error;
     }
@@ -3265,11 +3262,11 @@ void InotifyTree::InotifyNode::handleWatchFailure(int error) {
       mParent->getWatchDescriptor(), mName, mDevice, mInodeNumber, mThroughSymlink, mTree->mRestoringExclusions
     });
   } else if (error == ENOSPC) {
-    mTree->setError("Inotify limit reached");
+    mTree->setError({"Inotify limit reached"});
   } else if (error == ENOMEM) {
-    mTree->setError("Kernel out of memory");
+    mTree->setError({"Kernel out of memory"});
   } else if (error == EBADF || error == EINVAL) {
-    mTree->setError("Invalid file descriptor");
+    mTree->setError({"Invalid file descriptor"});
   }
 }
 

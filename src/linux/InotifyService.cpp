@@ -295,16 +295,16 @@ void InotifyService::reportRename(const std::string &fromPath, const std::string
   }
 }
 
-std::string InotifyService::getError() {
+WatchError InotifyService::getError() {
   if (mTree && mTree->hasErrored()) {
     return mTree->getError();
   }
 
   if (!isWatching()) {
-    return "Service shutdown unexpectedly";
+    return {"Service shutdown unexpectedly"};
   }
 
-  return "";
+  return {};
 }
 
 bool InotifyService::hasErrored() {
@@ -467,7 +467,7 @@ void InotifyService::renameDirectory(int fromWd, std::string fromName, int toWd,
   }
 }
 
-void InotifyService::setError(const std::string &error) {
+void InotifyService::setError(const WatchError &error) {
   mTree->setError(error);
 }
 

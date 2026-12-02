@@ -337,27 +337,33 @@ const PathFilter::CachedRules &PathFilter::rulesOf(const std::string &directory)
 }
 
 void PathFilter::retryFailedReads() {
-  if (!mFailedReads) {
-    return;
-  }
+  if (mFailedReads) refreshReads(false);
+}
+
+bool PathFilter::reloadGitignore() {
+  return refreshReads(true);
+}
+
+bool PathFilter::refreshReads(bool all) {
   std::lock_guard<std::mutex> lock(mMutex);
   bool failed = false;
   for (auto &cached : mDirectoryRules) {
-    if (cached.second.failed) {
+    if (all || cached.second.failed) {
       // Keys are spelled like the paths they come from, or lower-cased where case doesn't matter.
       refresh(cached.second, ignoreFileOf(cached.first), true, &cached.first);
       failed = failed || cached.second.failed;
     }
   }
-  if (mInfoExclude.failed) {
+  if (!mInfoExcludePath.empty() && (all || mInfoExclude.failed)) {
     refresh(mInfoExclude, fromGeneric(mInfoExcludePath), false, NULL);
     failed = failed || mInfoExclude.failed;
   }
-  if (mExcludesFile.failed) {
+  if (!mExcludesFilePath.empty() && (all || mExcludesFile.failed)) {
     refresh(mExcludesFile, fromGeneric(mExcludesFilePath), false, NULL);
     failed = failed || mExcludesFile.failed;
   }
   mFailedReads = failed;
+  return !failed;
 }
 
 const PathFilter::CachedRules &PathFilter::rulesOf(CachedRules &cached, const std::string &file) {

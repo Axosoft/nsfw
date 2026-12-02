@@ -10,4 +10,8 @@ struct WatchError {
   WatchErrorReason reason = WatchErrorReason::BACKEND_ERROR;
 };
 
+inline const WatchError EVENT_QUEUE_OVERFLOW = {
+  "Event queue exceeded maxQueuedEvents, events were lost", WatchErrorReason::EVENTS_LOST
+};
+
 #endif

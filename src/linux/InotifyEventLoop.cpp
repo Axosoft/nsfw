@@ -392,11 +392,14 @@ void InotifyEventLoop::work() {
       if (renamePending) {
         timeout = renameWait();
       } else {
-        // An ignore file change left for later, see InotifyService::settleFilterChange().
-        int filterWait = inotifyService->settleFilterChange();
+        // The service can clear its owning pointer before it joins this thread.
+        int filterWait = inotifyService->settleFilterChange(*this);
         if (filterWait >= 0) {
           timeout = filterWait;
         }
+        if (mEnded) break;
+        renamePending = mRename.isStarted;
+        if (renamePending) timeout = renameWait();
       }
       if (!mRename.isStarted && inotifyService->mTree->needsEntryRetry()) {
         auto now = std::chrono::steady_clock::now();
@@ -455,6 +458,10 @@ void InotifyEventLoop::work() {
   auto lock = lockEventHandling();
   mEnded = true;
   if (!error.message.empty()) inotifyService->setError(error);
+  if (!inotifyService->mGitignoreReloads.empty()) {
+    inotifyService->finishGitignoreReloads(inotifyService->mQueue->overflowed() ? EVENT_QUEUE_OVERFLOW :
+      inotifyService->mTree->getError());
+  }
   inotifyService->mTree->cancelFound();
 }
 

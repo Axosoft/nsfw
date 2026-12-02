@@ -77,6 +77,13 @@ public:
   void resumeFound();
   void cancelFound();
   bool needsEntryRetry() const { return !mChangedEntries.empty(); }
+  bool hasPendingFilterWork() const;
+  void beginFilterReload();
+  void endFilterReload();
+  const std::string &filterScanError() const { return mFilterScanError; }
+#ifdef NSFW_TEST_SLOW_1
+  bool testHoldFilterReload() const;
+#endif
   void entryChanged(int wd, const std::string &name, bool removed, EmitCreatedEvent emitCreatedEvent);
   void entryDropped(int wd, const std::string &name);
   void revalidateRejected(EmitCreatedEvent emitCreatedEvent);
@@ -133,7 +140,7 @@ private:
     InotifyNode *getParent();
     int getWatchDescriptor();
     int addWatch(int attributes, const std::string &fullPath);
-    void handleWatchFailure(int error);
+    void handleWatchFailure(int error, const std::string &fullPath);
     ino_t getInodeNumber();
     bool inotifyInit(const std::string &fullPath);
     bool registrationMatchesPath(const std::string &fullPath);
@@ -537,6 +544,10 @@ private:
   std::shared_ptr<PathFilter> mFilter;
   LinkFound mLinkFound;
   bool leadsToIgnored(const std::string &path, bool knownLink);
+  bool recordFilterScanFailure(int error, const std::string &path);
+  std::set<InotifyNode *> mUnscannedRestorations;
+  bool mCheckingFilterReload = false;
+  std::string mFilterScanError;
   std::string mWatchedPath;
   Directory mWatchedDirectory;
 

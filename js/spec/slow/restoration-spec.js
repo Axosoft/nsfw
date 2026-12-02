@@ -4,7 +4,9 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const nsfw = require('../../dist');
-const { countInotifyWatches, eventually, it, mkdirp, remove, sleep, watchCountReaches } = require('../common');
+const {
+  countInotifyWatches, eventually, it, mkdirp, remove, sleep, waitUntil, watchCountReaches
+} = require('../common');
 const fixture = require('./fixture');
 
 describe('inotify restoration (slow)', { skip: process.platform !== 'linux' }, function() {
@@ -13,6 +15,116 @@ describe('inotify restoration (slow)', { skip: process.platform !== 'linux' }, f
     waitFor, checkReturnState, waitingPath, untilWaiting, untilLoopWaits, whileHeld,
     barrier, expectWatched, reportedIn
   } = fixture();
+
+  it('waits for new directories queued by scans during a Git ignore reload', async function() {
+    const pruned = path.join(watchedPath, 'pruned');
+    const first = path.join(pruned, 'first');
+    const nested = path.join(first, 'nsfw-test-pause-after-read');
+    const releaseNested = path.join(first, 'nsfw-test-resume-event-loop');
+    const holdReload = watchedPath + '.nsfw-test-hold-reload';
+    const holdPruned = watchedPath + '.nsfw-test-listed-pruned';
+    const holdFirst = watchedPath + '.nsfw-test-listed-first';
+    const exclude = path.join(watchedPath, '.git', 'info', 'exclude');
+    await mkdirp(path.dirname(exclude));
+    await mkdirp(pruned);
+    await fsp.writeFile(exclude, 'pruned/\n');
+    for (const hold of [holdReload, holdPruned, holdFirst]) await fsp.writeFile(hold, '');
+    await remove(waitingPath);
+    const events = [];
+    const watcher = await nsfw(watchedPath, batch => events.push(...batch), {
+      respectGitignore: true,
+      excludedPatterns: ['/.git']
+    });
+
+    await watcher.start();
+    try {
+      await fsp.writeFile(exclude, '');
+      const reload = watcher.reloadGitignore();
+      void reload.catch(() => {});
+      await waitUntil(() => fs.existsSync(holdPruned + '.ready'), { message: 'Restored parent was never listed' });
+      await fsp.mkdir(first);
+      await remove(holdPruned);
+      await waitUntil(() => fs.existsSync(holdFirst + '.ready'), { message: 'Fresh directory was never listed' });
+      await fsp.mkdir(nested);
+      await remove(holdFirst);
+      await untilWaiting('The event loop never read the nested creation');
+      assert.ok(!fs.existsSync(holdReload + '.ready'), 'Reload reached readiness before the nested watch');
+      await remove(holdReload);
+      await fsp.writeFile(releaseNested, '');
+      await reload;
+
+      const file = path.join(nested, 'short-lived.file');
+      fs.writeFileSync(file, 'Visible');
+      fs.unlinkSync(file);
+      for (const action of [nsfw.actions.CREATED, nsfw.actions.DELETED]) {
+        await waitFor(events, event => event.action === action && event.directory === nested &&
+          event.file === 'short-lived.file', `action ${action} for short-lived.file`);
+      }
+    } finally {
+      await Promise.all([holdReload, holdPruned, holdFirst].map(remove));
+      await fsp.writeFile(releaseNested, '').catch(() => {});
+      await watcher.stop();
+    }
+  });
+
+  it('lets stop and restart proceed while a Git ignore reload is pending', async function() {
+    const hold = watchedPath + '.nsfw-test-hold-reload';
+    const deep = path.join(watchedPath, 'pruned', 'deep');
+    await mkdirp(path.join(watchedPath, '.git'));
+    await mkdirp(deep);
+    await fsp.writeFile(path.join(watchedPath, '.gitignore'), 'pruned/\n');
+    await fsp.writeFile(hold, '');
+    const events = [];
+    const watcher = await nsfw(watchedPath, batch => events.push(...batch), { respectGitignore: true });
+
+    await watcher.start();
+    try {
+      await fsp.writeFile(path.join(watchedPath, '.gitignore'), '');
+      const reload = watcher.reloadGitignore();
+      const rejected = assert.rejects(reload, /stopped or stopping watcher/);
+      await waitUntil(() => fs.existsSync(hold + '.ready'), { message: 'Reload did not reach readiness' });
+      const stopped = watcher.stop();
+      const restarted = watcher.start();
+      await Promise.all([rejected, stopped, restarted]);
+      await remove(hold);
+      await watcher.reloadGitignore();
+      await fsp.writeFile(path.join(deep, 'after-restart.file'), 'Visible');
+      await waitFor(events, event => event.action === nsfw.actions.CREATED && event.directory === deep &&
+        event.file === 'after-restart.file', 'creation after restart');
+    } finally {
+      await watcher.stop().catch(() => {});
+    }
+  });
+
+  for (const reason of ['root-changed', 'events-lost']) {
+    it(`rejects a pending Git ignore reload when the run reports ${reason}`, async function() {
+      const hold = watchedPath + '.nsfw-test-hold-reload';
+      await mkdirp(path.join(watchedPath, '.git'));
+      await fsp.writeFile(hold, '');
+      const failure = Promise.withResolvers();
+      const watcher = await nsfw(watchedPath, () => {}, {
+        respectGitignore: true,
+        maxQueuedEvents: 2,
+        errorCallback: (_error, details) => failure.resolve(details.reason)
+      });
+
+      await watcher.start();
+      try {
+        const reload = watcher.reloadGitignore();
+        const rejected = assert.rejects(reload, reason === 'root-changed' ? /root path changed/ : /events were lost/);
+        await waitUntil(() => fs.existsSync(hold + '.ready'), { message: 'Reload did not reach readiness' });
+        if (reason === 'root-changed') {
+          await fsp.rename(watchedPath, path.join(outsidePath, 'moved'));
+        } else {
+          for (let i = 0; i < 50; i++) fs.writeFileSync(path.join(watchedPath, `burst-${i}`), 'Flood');
+        }
+        await rejected;
+        assert.strictEqual(await failure.promise, reason);
+      } finally {
+        await watcher.stop().catch(() => {});
+      }
+    });
+  }
 
   it('restores the real entries after excluding link-held directories and keeps a linked subtree outside',
     async function() {

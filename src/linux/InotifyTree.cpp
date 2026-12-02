@@ -357,6 +357,44 @@ void InotifyTree::retryWatches(EmitCreatedEvent emitCreatedEvent) {
   }
 }
 
+bool InotifyTree::hasPendingFilterWork() const {
+  return !mFound.empty() || !mChangedEntries.empty() || !mRetries.empty() ||
+    !mSightedBehindMarker.empty() || !mQuarantined.empty() || mLinksAwaitScans || !mIncompleteScans.empty();
+}
+
+void InotifyTree::beginFilterReload() {
+  mCheckingFilterReload = true;
+  mFilterScanError.clear();
+}
+
+void InotifyTree::endFilterReload() {
+  mCheckingFilterReload = false;
+}
+
+#ifdef NSFW_TEST_SLOW_1
+static bool signalTestHold(const std::string &hold) {
+  if (access(hold.c_str(), F_OK) != 0) return false;
+  const int ready = open((hold + ".ready").c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (ready != -1) close(ready);
+  return true;
+}
+
+bool InotifyTree::testHoldFilterReload() const {
+  return signalTestHold(mWatchedPath + ".nsfw-test-hold-reload");
+}
+#endif
+
+bool InotifyTree::recordFilterScanFailure(int error, const std::string &path) {
+  if (error == 0 || (!mRestoringExclusions && !mCheckingFilterReload) ||
+    error == ENOENT || error == ENOTDIR || error == ELOOP) {
+    return false;
+  }
+  if (mCheckingFilterReload && mFilterScanError.empty()) {
+    mFilterScanError = "Could not restore a watch after reloading Git ignore rules: " + path;
+  }
+  return true;
+}
+
 // How many more events the queue takes, less a margin for other processes' events (a quarter of the queue at most, for
 // a small one): FIONREAD over the smallest event size counts the queued ones at most.
 int InotifyTree::roomInQueue(int queuedBytes) {
@@ -744,6 +782,7 @@ uint64_t InotifyTree::queueMarker(std::vector<Found> &pass) {
         if (node->registrationChanged()) {
           deferChangedEntry({ parent, node->getName(), found.emitCreatedEvent, node->foundByExclusionUpdate(), found.update, mLastRemoval, 0 });
         }
+        if (mUnscannedRestorations.count(node)) setRejected(parent, node->getName(), Rejected::BY_FILTER);
         parent->removeChild(node->getName());
         markScanIncomplete(parent);
       }
@@ -2834,6 +2873,12 @@ void InotifyTree::includeFiltered() {
   Creating creating(this);
   RestorationScope restoration(this, true);
   includeRejected(root, Rejections::BY_FILTER);
+  const auto unscanned = mUnscannedRestorations;
+  for (InotifyNode *node : unscanned) {
+    if (mUnscannedRestorations.count(node) && node->leadsToItself()) {
+      node->scan(node->getFullPath(), nullptr, true);
+    }
+  }
 }
 
 #ifdef NSFW_TEST_SLOW_1
@@ -2909,8 +2954,20 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   DirectoryListing listing;
   listing.countOrError = scandir(fullPath.c_str(), &listing.entries, NULL, alphasort);
   if (listing.countOrError < 0) {
+    if (mTree->recordFilterScanFailure(errno, fullPath)) mTree->mUnscannedRestorations.insert(this);
     return false;
   }
+#ifdef NSFW_TEST_SLOW_1
+  if (mTree->mCheckingFilterReload) {
+    const std::string hold = mTree->mWatchedPath + ".nsfw-test-listed-" + mName;
+    if (signalTestHold(hold)) {
+      for (int i = 0; i < 3000 && access(hold.c_str(), F_OK) == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+  }
+#endif
+  mTree->mUnscannedRestorations.erase(this);
 
   // What it reports can't be told from its IN_CREATE where a rename may have put another directory at its path.
   const bool reportEntry = !rescan || reportEntries;
@@ -2961,6 +3018,7 @@ InotifyTree::InotifyNode::~InotifyNode() {
   }
   mTree->mNodesByDirectory.erase({ mDevice, mInodeNumber });
   mTree->mIncompleteScans.erase(this);
+  mTree->mUnscannedRestorations.erase(this);
   mTree->mRejectedByPath.erase(this);
   mTree->mRejectedByAlias.erase(this);
   mTree->mRejectedByFilter.erase(this);
@@ -3010,7 +3068,11 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
   const bool listedAsOther = type != DT_UNKNOWN && type != DT_DIR && type != DT_LNK;
   int lookupError = listedAsOther ? 0 : (lstat(path.c_str(), &file) < 0 ? errno : 0);
   bool throughSymlink = lookupError == 0 && S_ISLNK(file.st_mode);
-  bool directory = lookupError == 0 && (!throughSymlink || stat(path.c_str(), &file) == 0) && S_ISDIR(file.st_mode);
+  const int targetError = throughSymlink && stat(path.c_str(), &file) != 0 ? errno : 0;
+  bool directory = lookupError == 0 && targetError == 0 && S_ISDIR(file.st_mode);
+  if (mTree->recordFilterScanFailure(lookupError ? lookupError : targetError, path)) {
+    mTree->setRejected(this, name, Rejected::BY_FILTER);
+  }
   const Rejected rejected = directory ?
     mTree->rejectionOfChild(this, name, throughSymlink ? Link::YES : Link::NO) : Rejected::NO;
   if (rejected != Rejected::NO) {
@@ -3099,6 +3161,9 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
   if (child->mRegistrationChanged) {
     mTree->deferChangedEntry({ this, name, emitCreatedEvent, mTree->mRestoringExclusions, mTree->mCurrentUpdate,
       mTree->mLastRemoval, 0 });
+  }
+  if (mTree->mUnscannedRestorations.count(child)) {
+    mTree->setRejected(this, name, Rejected::BY_FILTER);
   }
   // Its destructor releases the reservation.
   delete child;
@@ -3212,7 +3277,7 @@ bool InotifyTree::InotifyNode::rewatch(uint64_t marker, int &replaced) {
     mWatchDescriptor = addWatch(ATTRIBUTES, fullPath);
   }
   if (mWatchDescriptor == -1) {
-    handleWatchFailure(errno);
+    handleWatchFailure(errno, fullPath);
   }
   bool owned = mWatchDescriptor != -1 && mTree->mDroppedWatches.count(mWatchDescriptor) == 0 &&
     byWatchDescriptor.count(mWatchDescriptor) == 0;
@@ -3256,7 +3321,10 @@ int InotifyTree::InotifyNode::addWatch(int attributes, const std::string &fullPa
   return watchDescriptor;
 }
 
-void InotifyTree::InotifyNode::handleWatchFailure(int error) {
+void InotifyTree::InotifyNode::handleWatchFailure(int error, const std::string &fullPath) {
+  if (error != ENOSPC && mTree->recordFilterScanFailure(error, fullPath)) {
+    mTree->mUnscannedRestorations.insert(this);
+  }
   if (error == ENOSPC && mParent != NULL && !mTree->mDroppedWatches.empty()) {
     mTree->mRetries.push_back({
       mParent->getWatchDescriptor(), mName, mDevice, mInodeNumber, mThroughSymlink, mTree->mRestoringExclusions
@@ -3326,7 +3394,7 @@ bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
   mAlive = (mWatchDescriptor != -1);
 
   if (!mAlive) {
-    handleWatchFailure(errno);
+    handleWatchFailure(errno, fullPath);
     return false;
   }
 

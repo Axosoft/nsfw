@@ -4983,6 +4983,12 @@ describe('Node Sentinel File Watcher', function() {
         await fsp.writeFile(path.join(inPath, '.gitignore'), gitignore);
       }
 
+      async function replaceIgnoreFile(file, contents) {
+        const replacement = file + '.next';
+        await fsp.writeFile(replacement, contents);
+        await fsp.rename(replacement, file);
+      }
+
       // In a process of its own: the warning is emitted once per process.
       async function deprecationWarnings(usesExcludedPaths) {
         const script = `
@@ -5446,6 +5452,105 @@ describe('Node Sentinel File Watcher', function() {
           await barrier();
           await eventuallyReported(actual, changing);
         }, inPath, { respectGitignore: true });
+      });
+
+      it('reloads root and nested ignore files and watches the included descendants immediately', async function() {
+        await makeRepository('root-pruned/\n');
+        const rootPruned = path.join(inPath, 'root-pruned');
+        const nested = path.join(inPath, 'package');
+        const nestedPruned = path.join(nested, 'nested-pruned');
+        for (const dir of [rootPruned, nestedPruned]) await mkdirp(path.join(dir, 'deep', 'deeper'));
+        const nestedIgnore = path.join(nested, '.gitignore');
+        await fsp.writeFile(nestedIgnore, 'nested-pruned/\n');
+        const hidden = path.join(rootPruned, 'deep', 'while-excluded.file');
+
+        await withWatchers(inPath, [], async ({ watch, actual, excluded }) => {
+          await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+          await fsp.writeFile(path.join(inPath, '.gitignore'), '');
+          await fsp.writeFile(nestedIgnore, '');
+          await Promise.all([watch.reloadGitignore(), watch.reloadGitignore()]);
+          const directories = [rootPruned, path.join(rootPruned, 'deep', 'deeper'),
+            nestedPruned, path.join(nestedPruned, 'deep', 'deeper')];
+          await Promise.all(directories.map((dir, i) => expectReported(actual, dir, `after-reload-${i}.file`)));
+          assert.deepStrictEqual(eventsNamed(actual.events, 'while-excluded.file'), []);
+        }, inPath, { respectGitignore: true });
+      });
+
+      it('reloads supplied repository and global exclude files after atomic replacement', async function() {
+        const commonGit = path.join(workDir, 'common.git');
+        const checkoutGit = path.join(commonGit, 'worktrees', 'checkout');
+        const infoExclude = path.join(commonGit, 'info', 'checkout.exclude');
+        const globalExclude = path.join(workDir, 'global.exclude');
+        await outputFile(path.join(checkoutGit, 'commondir'), '../..\n');
+        await fsp.writeFile(path.join(inPath, '.git'), 'gitdir: ../common.git/worktrees/checkout\n');
+        await outputFile(infoExclude, 'info-hidden/\n');
+        await fsp.writeFile(globalExclude, 'global-hidden/\n');
+        const local = path.join(inPath, 'info-hidden', 'deep');
+        const global = path.join(inPath, 'global-hidden', 'deep');
+        await mkdirp(local);
+        await mkdirp(global);
+
+        await withWatchers(inPath, [], async ({ watch, actual, excluded }) => {
+          for (const dir of [local, global]) {
+            const hidden = path.join(dir, 'hidden.file');
+            await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+          }
+          await replaceIgnoreFile(infoExclude, '');
+          await replaceIgnoreFile(globalExclude, '');
+          await watch.reloadGitignore();
+          await Promise.all([expectReported(actual, local), expectReported(actual, global)]);
+        }, inPath, {
+          respectGitignore: true,
+          excludedPatterns: ['/.git'],
+          gitignoreConfig: { infoExcludePath: infoExclude, excludesFilePath: globalExclude }
+        });
+      });
+
+      it('rejects a failed Git ignore read and keeps its last known rules', { skip: process.platform === 'win32' },
+        async function() {
+          await makeRepository('');
+          const globalExclude = path.join(workDir, 'global.exclude');
+          await fsp.writeFile(path.join(inPath, '.git', 'config'), `[core]\nexcludesFile = "${globalExclude}"\n`);
+          await fsp.writeFile(globalExclude, 'hidden/\n');
+          const directory = path.join(inPath, 'hidden');
+          await mkdirp(directory);
+
+          await withWatchers(inPath, [], async ({ watch, actual, excluded }) => {
+            await fsp.symlink(path.basename(globalExclude), globalExclude + '.next');
+            await fsp.rename(globalExclude + '.next', globalExclude);
+            await assert.rejects(watch.reloadGitignore(), /Could not reload Git ignore rules/);
+            const hidden = path.join(directory, 'hidden.file');
+            await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+            await replaceIgnoreFile(globalExclude, '');
+            await watch.reloadGitignore();
+            await expectReported(actual, directory);
+          }, inPath, { respectGitignore: true });
+        });
+
+      it('requires an active directory watch with respectGitignore to reload rules', async function() {
+        await makeRepository('');
+        const file = path.join(inPath, 'testing4.file');
+        const unconfigured = await nsfw(inPath, () => {});
+        const singleFile = await nsfw(file, () => {}, { respectGitignore: true });
+        for (const watcher of [unconfigured, singleFile]) {
+          await watcher.start();
+          try {
+            await assert.rejects(watcher.reloadGitignore(), /requires a directory watcher with respectGitignore/);
+          } finally {
+            await watcher.stop();
+          }
+        }
+        const watcher = await nsfw(inPath, () => {}, { respectGitignore: true });
+        await assert.rejects(watcher.reloadGitignore(), /stopped or stopping watcher/);
+        await watcher.start();
+        const reload = assert.rejects(watcher.reloadGitignore(), /stopped or stopping watcher/);
+        await Promise.all([reload, watcher.stop()]);
+        await watcher.start();
+        try {
+          await watcher.reloadGitignore();
+        } finally {
+          await watcher.stop();
+        }
       });
 
       for (const replace of [false, true]) {

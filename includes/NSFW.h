@@ -37,11 +37,11 @@ class NSFW : public Napi::ObjectWrap<NSFW> {
     // What the delivery thread hands to the main thread. Each CallJs takes ownership of it, also when the environment
     // is torn down with the call still queued and it only frees it.
     struct EventDelivery;
-    struct ErrorDelivery;
+    struct RunDelivery;
     static void callEventJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, EventDelivery *delivery);
-    static void callErrorJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, ErrorDelivery *delivery);
+    static void callRunJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, RunDelivery *delivery);
     using EventCallback = Napi::TypedThreadSafeFunction<std::nullptr_t, EventDelivery, &NSFW::callEventJs>;
-    using ErrorCallback = Napi::TypedThreadSafeFunction<std::nullptr_t, ErrorDelivery, &NSFW::callErrorJs>;
+    using RunCallback = Napi::TypedThreadSafeFunction<std::nullptr_t, RunDelivery, &NSFW::callRunJs>;
 
     static const char *const EVENT_CALLBACK_KEY;
     static const char *const ERROR_CALLBACK_KEY;
@@ -106,7 +106,7 @@ class NSFW : public Napi::ObjectWrap<NSFW> {
 
       private:
         enum JobStatus { STARTED, ALREADY_RUNNING, COULD_NOT_START, JOB_NOT_EXECUTED_YET };
-        ErrorCallback mErrorCallback;
+        RunCallback mRunCallback;
         EventCallback mEventCallback;
         JobStatus mStatus;
         uint64_t mRunId;
@@ -199,6 +199,15 @@ class NSFW : public Napi::ObjectWrap<NSFW> {
     };
 
     Napi::Value UpdateExcludedPatterns(const Napi::CallbackInfo &info);
+
+    class ReloadGitignoreWorker: public Job {
+      public:
+        ReloadGitignoreWorker(Napi::Env env, NSFW *nsfw): Job(env, nsfw) {}
+        void Execute();
+        void OnOK() {}
+    };
+
+    Napi::Value ReloadGitignore(const Napi::CallbackInfo &info);
 
   public:
     static Napi::Object Init(Napi::Env, Napi::Object exports);

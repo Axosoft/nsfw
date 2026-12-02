@@ -641,6 +641,9 @@ async function createFileWatcher(NSFW: NativeBinding, watchedFile: string, repor
       return [...currentExcludedPaths];
     },
     getExcludedPatterns: async () => [...currentExcludedPatterns],
+    reloadGitignore: async () => {
+      throw new Error('Reloading Git ignore rules requires a directory watcher with respectGitignore enabled');
+    },
     updateExcludedPatterns: async patterns => {
       currentExcludedPatterns = patterns;
       return [...currentExcludedPatterns];
@@ -764,6 +767,7 @@ function createWatcher(implementation: Implementation, context: PathContext): ns
       return whenReady(() => implementation.getExcludedPaths());
     },
     getExcludedPatterns: () => whenReady(() => implementation.getExcludedPatterns()),
+    reloadGitignore: async () => whenReady(() => implementation.reloadGitignore()),
     updateExcludedPatterns: async patterns => {
       validateExcludedPatterns(patterns);
       const snapshot = [...patterns];
@@ -850,6 +854,11 @@ namespace nsfw {
      * resolves with the patterns this call set, even if a later call has replaced them.
      */
     updateExcludedPatterns: (excludedPatterns: string[]) => Promise<string[]>;
+    /**
+     * Refresh the Git ignore files and wait for an active directory watch with respectGitignore to apply them.
+     * Read newly included paths after this resolves to account for changes made while they were excluded.
+     */
+    reloadGitignore: () => Promise<void>;
   }
 
   export const enum ActionType {

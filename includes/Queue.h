@@ -102,8 +102,8 @@ public:
   // What wakes the delivery thread of the run that watches, which sleeps until one of them comes instead of checking
   // on a timer. WAKE_EVENTS comes with every event queued, or once a hold of them is released, WAKE_FLUSH along with
   // it once a flush is due, see flushDue(), WAKE_ERROR from the watcher when it records an error or from the queue
-  // when it overflows, and WAKE_STOP from the run when it ends.
-  enum Wake : unsigned { WAKE_EVENTS = 1, WAKE_ERROR = 2, WAKE_STOP = 4, WAKE_FLUSH = 8 };
+  // when it overflows, and WAKE_STOP from the run when it ends, and WAKE_RELOAD when a reload may be completed.
+  enum Wake : unsigned { WAKE_EVENTS = 1, WAKE_ERROR = 2, WAKE_STOP = 4, WAKE_FLUSH = 8, WAKE_RELOAD = 16 };
   void wake(unsigned reasons);
   // Blocks until a wake for one of reasons comes or the deadline passes, and takes the ones that came, which the
   // later calls don't see. The wakes for other reasons stay for them, and don't interrupt this one.

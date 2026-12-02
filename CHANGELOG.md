@@ -13,6 +13,8 @@
 - `excludedPaths` suppresses events for an exact excluded file or directory as well as events below that directory,
   including paths created after the watcher started. Changes to an exactly excluded `.gitignore` still reload its
   rules when `respectGitignore` is enabled (#306).
+- Windows reports removal of a visible file renamed to an exactly excluded path even when a directory-only pattern
+  matches the old name.
 
 ## 3.2.1
 

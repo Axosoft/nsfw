@@ -791,14 +791,13 @@ void Watcher::forgetOldScans() {
   }
 }
 
-void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind kind) {
+void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind filterKind, PathFilter::Kind kind) {
   forgetScanned(fileName);
   if (isExcluded(fileName)) {
     noteExcludedRules(fileName, true);
     refreshExcludedLink(fileName);
   } else {
-    mQueue->enqueue(DELETED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", PathFilter::Kind::UNKNOWN,
-      kind);
+    mQueue->enqueue(DELETED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", filterKind, kind);
   }
 }
 
@@ -824,7 +823,11 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
     noteExcludedRules(newFileName, true);
     refreshExcludedLink(newFileName);
     // Moved, not removed: what arrived can still be looked up, as when the filter turns a rename into a removal.
-    handleRemoval(oldFileName, reportedKindOf(GetFileAttributesW(joinPath(mPath, newFileName).data())));
+    const EntryInfo info = entryInfo(joinPath(mPath, newFileName));
+    const auto filterKind = mFilter && mFilter->isActive() && isLink(info)
+      ? PathFilter::kindOf(getUTF8Directory(newFileName), getUTF8FileName(newFileName))
+      : kindOf(info);
+    handleRemoval(oldFileName, filterKind, reportedKindOf(info.attributes));
   } else {
     // The listener never saw what a directory held under an excluded or ignored name, whatever the queue makes of
     // the rename. The queue is told it is a directory, so that it judges the old name as such too.

@@ -525,7 +525,7 @@ describe('Node Sentinel File Watcher', function() {
           oldFile: event.oldFile, newDirectory: event.newDirectory, newFile: event.newFile }));
         // ReadDirectoryChangesW also reports a removal next to the rename.
         if (process.platform === 'win32') {
-          assert.ok(actual.some(event => isDeepStrictEqual(event, expected)), JSON.stringify(events));
+          assert.deepStrictEqual(actual.filter(event => event.action === RENAMED), [expected]);
         } else {
           assert.deepStrictEqual(actual, [expected]);
         }

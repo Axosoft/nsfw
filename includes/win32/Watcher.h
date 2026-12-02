@@ -46,7 +46,7 @@ class Watcher
     // kind: what the entry was, when known, see Event::kind.
     void handleRemoval(const std::wstring &fileName, PathFilter::Kind kind = PathFilter::Kind::UNKNOWN);
     void handleRename(const std::wstring &oldFileName, const std::wstring &newFileName);
-    void flushPendingRename();
+    void flushPendingRename(bool recoverCaseChange = true);
     bool isIgnoredDirectory(const std::wstring &fileName);
     void reportContents(const std::wstring &directory);
     bool consumeScanned(const std::wstring &fileName);

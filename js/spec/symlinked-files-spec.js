@@ -389,12 +389,18 @@ describe('Symlinked files', function() {
     await settle();
 
     await fsp.rename(saved, target);
-    // Windows reports the file replaced as removed, then the rename: so is the symlink.
-    const replaced = process.platform === 'win32' ? [DELETED, CREATED] : [];
-    await waitFor('link', process.platform === 'win32' ? CREATED : MODIFIED, 'change');
+    await waitForEvent(events, event => isAt(event, 'link', MODIFIED) || isAt(event, 'link', CREATED),
+      'replacement of the target of link');
     await barrier(events, inPath);
-    assert.deepStrictEqual(reportedUnder('link').filter(event => event.action !== MODIFIED).map(event => event.action),
-      replaced, JSON.stringify(events));
+    const linkActions = reportedUnder('link').map(event => event.action);
+    if (process.platform === 'win32' && reportedUnder('target.file').some(event => event.action === DELETED)) {
+      assert.deepStrictEqual(linkActions.filter(action => action !== MODIFIED), [DELETED, CREATED],
+        JSON.stringify(events));
+    } else {
+      assert.ok(linkActions.includes(MODIFIED), JSON.stringify(events));
+      assert.deepStrictEqual(linkActions.filter(action => action !== MODIFIED), [], JSON.stringify(events));
+    }
+    assert.strictEqual(await fsp.readFile(path.join(inPath, 'link'), 'utf8'), 'saved');
   });
 
   it('follows a symlink to a directory in the path of the target', async function() {

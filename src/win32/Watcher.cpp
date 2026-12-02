@@ -434,7 +434,7 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
     // What this read lost may be the new name of the pending rename, or the old name of another one whose new name
     // starts the next read: the pending old name can't be paired anymore. It may also be the removal of an entry a
     // scan found, whose creation that follows would be taken for the one the scan already reported.
-    flushPendingRename();
+    flushPendingRename(false);
     releaseRemoval();
     mScannedEntries.clear();
     if (errorCode == ERROR_OPERATION_ABORTED) {
@@ -778,12 +778,31 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
   }
 }
 
-void Watcher::flushPendingRename() {
-  if (!mPendingOldName.empty()) {
-    handleRemoval(mPendingOldName);
-    mPendingOldName.clear();
-    mRenameDeadline = NO_DEADLINE;
+void Watcher::flushPendingRename(bool recoverCaseChange) {
+  if (mPendingOldName.empty()) {
+    return;
   }
+
+  const std::wstring oldName = std::move(mPendingOldName);
+  mPendingOldName.clear();
+  mRenameDeadline = NO_DEADLINE;
+
+  // ReFS can omit the new-name record for a case-only rename. The old spelling still resolves to the same name.
+  if (recoverCaseChange) {
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(joinPath(mPath, oldName).c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+      FindClose(find);
+      const auto basename = oldName.find_last_of(L'\\') + 1;
+      const wchar_t *oldBasename = oldName.c_str() + basename;
+      if (oldName.compare(basename, std::wstring::npos, data.cFileName) != 0 &&
+          CompareStringOrdinal(oldBasename, -1, data.cFileName, -1, TRUE) == CSTR_EQUAL) {
+        handleRename(oldName, oldName.substr(0, basename) + data.cFileName);
+        return;
+      }
+    }
+  }
+  handleRemoval(oldName);
 }
 
 void Watcher::start() {

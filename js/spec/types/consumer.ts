@@ -3,12 +3,18 @@
 import nsfw = require('nsfw');
 
 async function watch(): Promise<void> {
+  const gitignoreConfig: nsfw.GitignoreConfig = {
+    ignoreCase: false,
+    infoExcludePath: '/repo/.git/info/exclude',
+    excludesFilePath: null
+  };
   const options: Partial<nsfw.Options> = {
     debounceMS: 100,
     errorCallback: (error: Error) => { throw error; },
     excludedPaths: ['/watched/ignored'],
     excludedPatterns: ['*.log', '!keep.log'],
     respectGitignore: true,
+    gitignoreConfig,
     followFileSymlinks: true,
     maxQueuedEvents: 1000000
   };
@@ -86,6 +92,8 @@ async function watch(): Promise<void> {
   await nsfw('/watched', () => {}, { debounce: 100 });
   // @ts-expect-error nativeBinding is a path or the loaded addon.
   await nsfw('/watched', () => {}, { nativeBinding: 1 });
+  // @ts-expect-error Excludes files take an absolute path or null.
+  await nsfw('/watched', () => {}, { gitignoreConfig: { excludesFilePath: false } });
   // @ts-expect-error A class that does not build watchers is not the addon.
   await nsfw('/watched', () => {}, { nativeBinding: class {} });
   // @ts-expect-error A renamed event has no `file`.

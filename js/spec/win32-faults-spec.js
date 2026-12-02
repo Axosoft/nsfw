@@ -10,6 +10,18 @@ const nsfw = require('../dist');
 const KiB = 1024;
 const bufferBytes = () => nsfw._native.getReadBufferBytes();
 
+it('allows caller-supplied excludes on the watched UNC share across namespace spellings', function() {
+  const allowed = nsfw._native.isLocalGitignorePath;
+  const watched = '//?/UNC/Host/Share/checkout';
+  assert.strictEqual(allowed('//host/share/repository.rules', watched), true);
+  assert.strictEqual(allowed('//?/unc/host/share/repository.rules', '//host/share'), true);
+  assert.strictEqual(allowed('//host/share-next/repository.rules', watched), false);
+  assert.strictEqual(allowed('//?/UNC/other/share/repository.rules', watched), false);
+  assert.strictEqual(allowed('//host/share/repository.rules', '//?/C:/checkout'), false);
+  assert.strictEqual(allowed('//?/GLOBALROOT/Device/repository.rules', watched), false);
+  assert.strictEqual(allowed('//./pipe/repository.rules', watched), false);
+});
+
 describe('Windows read buffers', function() {
   assert.ok(nsfw._native.NSFW_TEST_FAULTS === true, 'NSFW should be built with NSFW_TEST_FAULTS');
 

@@ -6,7 +6,8 @@ type Implementation = nsfw.NSFW;
 interface NativeBinding {
   // recursive: internal, false only reports the entries of watchPath itself, and follows no symlink. Defaults to true.
   new (watchPath: string, eventCallback: EventCallback,
-    options: Required<Omit<nsfw.Options, 'nativeBinding' | 'maxQueuedEvents' | 'errorCallback'>> & {
+    options: Required<Omit<nsfw.Options, 'nativeBinding' | 'maxQueuedEvents' | 'errorCallback' | 'gitignoreConfig'>> & {
+      gitignoreConfig?: nsfw.GitignoreConfig;
       recursive?: boolean;
       maxQueuedEvents?: number;
       errorCallback: (error: unknown, details?: nsfw.WatchErrorDetails) => void;
@@ -654,6 +655,7 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   excludedPatterns = [],
   nativeBinding,
   respectGitignore = false,
+  gitignoreConfig,
   followFileSymlinks = false,
   maxQueuedEvents
 }: Partial<nsfw.Options> = {}): Promise<{ implementation: Implementation; context: PathContext }> {
@@ -722,6 +724,7 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
         excludedPaths: effectivePaths,
         excludedPatterns: [...excludedPatterns],
         respectGitignore,
+        ...(gitignoreConfig === undefined ? {} : { gitignoreConfig }),
         followFileSymlinks,
         maxQueuedEvents
       });
@@ -904,6 +907,15 @@ namespace nsfw {
     readonly reason: WatchErrorReason;
   }
 
+  export interface GitignoreConfig {
+    /** The checkout's effective core.ignorecase. Defaults to the watched filesystem's case behavior. */
+    ignoreCase?: boolean;
+    /** Absolute path to the checkout's repository excludes file. Null disables it. Defaults to Git's info/exclude. */
+    infoExcludePath?: string | null;
+    /** Absolute path to the effective user excludes file. Null disables it. Defaults to nsfw's file discovery. */
+    excludesFilePath?: string | null;
+  }
+
   export interface Options {
     /** time in milliseconds to debounce the event callback */
     debounceMS?: number;
@@ -929,6 +941,8 @@ namespace nsfw {
      * Defaults to false.
      */
     respectGitignore?: boolean;
+    /** Effective Git ignore settings for a trusted checkout. Applies with respectGitignore enabled. */
+    gitignoreConfig?: GitignoreConfig;
     /**
      * The addon to use instead of the one nsfw finds next to itself: the absolute path to its `.node` file, or the
      * module a `require()` of that file returned. Overrides the `NSFW_NATIVE_BINDING` environment variable. Each

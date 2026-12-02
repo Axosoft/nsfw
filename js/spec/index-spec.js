@@ -5017,6 +5017,25 @@ describe('Node Sentinel File Watcher', function() {
           /^TypeError: excludedPatterns must be an array of strings/);
         await assert.rejects(() => nsfw(inPath, () => {}, { respectGitignore: 'yes' }),
           /^TypeError: respectGitignore must be a boolean/);
+        for (const [gitignoreConfig, field] of [
+          [null, 'gitignoreConfig'],
+          [[], 'gitignoreConfig'],
+          [{ ignoreCase: 'false' }, 'gitignoreConfig.ignoreCase'],
+          [{ infoExcludePath: 'relative/exclude' }, 'gitignoreConfig.infoExcludePath'],
+          [{ excludesFilePath: path.join(inPath, 'ignore\0extra') }, 'gitignoreConfig.excludesFilePath']
+        ]) {
+          await assert.rejects(() => nsfw(inPath, () => {}, { gitignoreConfig }),
+            error => error instanceof TypeError && error.message.startsWith(`options.${field} must be`));
+        }
+        if (process.platform === 'win32') {
+          for (const infoExcludePath of [
+            'C:relative', '\\root-relative', '\\\\?\\C:relative',
+            '\\\\.\\pipe\\ignore', '\\\\?\\GLOBALROOT\\Device\\ignore'
+          ]) {
+            await assert.rejects(() => nsfw(inPath, () => {}, { gitignoreConfig: { infoExcludePath } }),
+              /^TypeError: options\.gitignoreConfig\.infoExcludePath must be an absolute path or null\./);
+          }
+        }
       });
 
       it('excludes what glob patterns match', async function() {
@@ -5204,6 +5223,212 @@ describe('Node Sentinel File Watcher', function() {
           await exerciseExcludedFile(path.join(inPath, 'other.data'), excluded);
           await expectReported(actual, inPath, 'wanted.tmp');
         }, inPath, options);
+      });
+
+      function git(directory, ...args) {
+        return execFile('git', ['-C', directory, ...args], {
+          env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(workDir, 'gitconfig') }
+        });
+      }
+
+      for (const ignoreCase of [false, true]) {
+        it(`matches Git with core.ignorecase=${ignoreCase} and preserves explicit exclusions`, async function() {
+          await git(inPath, 'init', '-q', '--template=');
+          const infoExcludePath = path.join(inPath, '.git', 'info', 'exclude');
+          await mkdirp(path.dirname(infoExcludePath));
+          const excludesFilePath = path.join(workDir, 'user excludes');
+          await fsp.writeFile(path.join(inPath, '.gitignore'), 'lower.file\nexact.file\n');
+          await fsp.writeFile(infoExcludePath, 'repo.file\n');
+          await fsp.writeFile(excludesFilePath, 'user.file\n');
+          const paths = ['LOWER.file', 'REPO.file', 'USER.file', 'exact.file'];
+          const nativeIgnoresCase = process.platform === 'win32' || fs.existsSync(path.join(inPath, 'TESTING4.file'));
+          const explicitPath = path.join(inPath, 'exact-path.file');
+          const options = {
+            respectGitignore: true,
+            gitignoreConfig: { ignoreCase, infoExcludePath, excludesFilePath },
+            excludedPatterns: ['explicit.file']
+          };
+
+          await withWatchers(inPath, [explicitPath], async ({ actual, excluded }) => {
+            for (const name of paths) {
+              const candidate = path.join(inPath, name);
+              if (ignoreCase || name === 'exact.file') {
+                await excluded(candidate, undefined, () => fsp.writeFile(candidate, 'Ignored'));
+              } else {
+                await expectReported(actual, inPath, name);
+              }
+            }
+            const { stdout } = await git(inPath, '-c', `core.ignorecase=${ignoreCase}`,
+              '-c', `core.excludesFile=${excludesFilePath}`,
+              'ls-files', '--others', '--exclude-standard', '--', ...paths);
+            assert.deepStrictEqual(stdout.trim().split(/\r?\n/).filter(Boolean).sort(),
+              paths.filter(name => eventsNamed(actual.events, name).length > 0).sort());
+
+            if (nativeIgnoresCase) {
+              const explicit = path.join(inPath, 'EXPLICIT.file');
+              await excluded(explicit, undefined, () => fsp.writeFile(explicit, 'Explicit pattern'));
+              const exact = path.join(inPath, 'EXACT-PATH.file');
+              await excluded(exact, undefined, () => fsp.writeFile(exact, 'Explicit path'));
+            } else {
+              await expectReported(actual, inPath, 'EXPLICIT.file');
+              await expectReported(actual, inPath, 'EXACT-PATH.file');
+            }
+          }, inPath, options);
+        });
+      }
+
+      it('uses supplied excludes files in Git precedence order', async function() {
+        await makeRepository('');
+        const subdirectory = path.join(inPath, 'folder4');
+        await fsp.writeFile(path.join(subdirectory, '.gitignore'), '!per-directory.file\n');
+        const infoExcludePath = path.join(workDir, 'repo excludes');
+        const excludesFilePath = path.join(workDir, 'user excludes');
+        await fsp.writeFile(infoExcludePath, 'repo.file\nper-directory.file\n!priority.file\n');
+        await fsp.writeFile(excludesFilePath, 'user.file\nper-directory.file\npriority.file\n');
+        const options = { respectGitignore: true, gitignoreConfig: { infoExcludePath, excludesFilePath } };
+
+        await withWatchers(inPath, [], async ({ actual, excluded }) => {
+          for (const name of ['repo.file', 'user.file']) {
+            const candidate = path.join(inPath, name);
+            await excluded(candidate, undefined, () => fsp.writeFile(candidate, 'Ignored'));
+          }
+          await expectReported(actual, inPath, 'priority.file');
+          await expectReported(actual, subdirectory, 'per-directory.file');
+        }, inPath, options);
+      });
+
+      const excludesFileSpellings = ['direct', 'dot segment'];
+      if (process.platform !== 'win32') excludesFileSpellings.push('symlink and ..');
+      for (const spelling of excludesFileSpellings) {
+        it(`reloads a custom repository excludes file modified in place (${spelling})`, async function() {
+          await makeRepository('');
+          const directory = path.join(inPath, 'folder4');
+          const fileName = 'repository.rules';
+          const excludesFile = path.join(inPath, fileName);
+          await fsp.writeFile(excludesFile, 'folder4/\n');
+          let infoExcludePath = excludesFile;
+          if (spelling === 'dot segment') {
+            const upper = fileName.toUpperCase();
+            const spelledName = fs.existsSync(path.join(inPath, upper)) ? upper : fileName;
+            infoExcludePath = `${inPath}${path.sep}.${path.sep}${spelledName}`;
+          } else if (spelling === 'symlink and ..') {
+            const link = path.join(workDir, 'alias');
+            await fsp.symlink(directory, link, 'dir');
+            infoExcludePath = `${link}/../${fileName}`;
+          }
+
+          await withWatchers(inPath, [], async ({ actual, barrier, excluded }) => {
+            const ignored = path.join(directory, 'before.file');
+            await excluded(ignored, undefined, () => fsp.writeFile(ignored, 'Ignored'));
+            await actual.observe(excludesFile, CHANGED, () => appendFile(excludesFile, '!folder4/\n'));
+            await barrier();
+            await eventuallyReported(actual, directory);
+          }, inPath, { respectGitignore: true, gitignoreConfig: { ignoreCase: false, infoExcludePath } });
+        });
+      }
+
+      it('loads a custom repository excludes file when its parent directories appear', async function() {
+        await makeRepository('');
+        const directory = path.join(inPath, 'later', 'nested');
+        const excludesFile = path.join(directory, 'repository.rules');
+        const infoExcludePath = `${inPath}${path.sep}.${path.sep}later${path.sep}nested${path.sep}repository.rules`;
+        const gitignoreConfig = { infoExcludePath, excludesFilePath: null };
+
+        await withWatchers(inPath, [], async ({ actual, barrier, excluded }) => {
+          await expectReported(actual, inPath, 'first.ignored');
+          await mkdirp(directory);
+          await barrier();
+          await actual.observe(excludesFile, CHANGED, () => fsp.writeFile(excludesFile, '*.ignored\n'));
+          await barrier();
+          const ignored = path.join(inPath, 'later.ignored');
+          await excluded(ignored, undefined, () => fsp.writeFile(ignored, 'Ignored'));
+        }, inPath, { respectGitignore: true, gitignoreConfig });
+      });
+
+      it('reloads both rule sources when one file serves as .gitignore and repository excludes', async function() {
+        await makeRepository('');
+        const directory = path.join(inPath, 'folder4');
+        const infoExcludePath = path.join(directory, '.gitignore');
+        await fsp.writeFile(infoExcludePath, 'ordinary-*.file\nrename-*.file\n');
+
+        await withWatchers(inPath, [], async ({ actual, barrier, excluded }) => {
+          for (const parent of [inPath, directory]) {
+            const ignored = path.join(parent, 'ordinary-before.file');
+            await excluded(ignored, undefined, () => fsp.writeFile(ignored, 'Ignored'));
+          }
+          await actual.observe(infoExcludePath, CHANGED, () => appendFile(infoExcludePath, '!ordinary-*.file\n'));
+          await barrier();
+          for (const parent of [inPath, directory]) {
+            await expectReported(actual, parent, 'ordinary-after.file');
+            const ignored = path.join(parent, 'rename-before.file');
+            await excluded(ignored, undefined, () => fsp.writeFile(ignored, 'Ignored'));
+          }
+          const replacement = path.join(directory, 'replacement.rules');
+          await fsp.writeFile(replacement, '');
+          await barrier();
+          await fsp.rename(replacement, infoExcludePath);
+          await barrier();
+          for (const parent of [inPath, directory]) {
+            await expectReported(actual, parent, 'rename-after.file');
+          }
+        }, inPath, { respectGitignore: true, gitignoreConfig: { infoExcludePath } });
+      });
+
+      it('uses the shared excludes file in a linked worktree and honors explicitly absent files', async function() {
+        await git(inPath, 'init', '-q', '--template=');
+        await git(inPath, '-c', 'user.name=Watcher Test', '-c', 'user.email=watcher@example.com',
+          '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Initial commit', '--allow-empty');
+        const linked = path.join(workDir, 'linked checkout');
+        await git(inPath, 'worktree', 'add', '-q', '--detach', linked);
+        const { stdout } = await git(linked, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude');
+        const sharedExclude = stdout.trim();
+        assert.strictEqual(path.normalize(sharedExclude), path.join(inPath, '.git', 'info', 'exclude'));
+        const userExcludes = path.join(workDir, 'user excludes');
+        await mkdirp(path.dirname(sharedExclude));
+        await fsp.writeFile(sharedExclude, 'shared-*.file\n');
+        await fsp.writeFile(userExcludes, 'user-*.file\n');
+        await git(inPath, 'config', 'core.excludesFile', userExcludes);
+
+        await withWatchers(linked, [], async ({ actual, excluded }) => {
+          const candidate = path.join(linked, 'shared-default.file');
+          await excluded(candidate, undefined, () => fsp.writeFile(candidate, 'Ignored'));
+          await expectReported(actual, linked, 'user-absent.file');
+        }, linked, { respectGitignore: true, gitignoreConfig: {
+          infoExcludePath: sharedExclude,
+          excludesFilePath: null
+        } });
+
+        await withWatchers(linked, [], async ({ actual, excluded }) => {
+          await expectReported(actual, linked, 'shared-absent.file');
+          const candidate = path.join(linked, 'user-default.file');
+          await excluded(candidate, undefined, () => fsp.writeFile(candidate, 'Ignored'));
+        }, linked, { respectGitignore: true, gitignoreConfig: { infoExcludePath: null } });
+      });
+
+      it('only uses supplied Git ignore settings when respectGitignore is enabled', async function() {
+        await makeRepository('root.file\n');
+        const infoExcludePath = path.join(workDir, 'repo excludes');
+        await fsp.writeFile(infoExcludePath, 'repo.file\n');
+        await withWatchers(inPath, [], async ({ actual }) => {
+          await expectReported(actual, inPath, 'root.file');
+          await expectReported(actual, inPath, 'repo.file');
+        }, inPath, { gitignoreConfig: { infoExcludePath } });
+      });
+
+      it('keeps the spelling of a case-sensitive directory rule when updating explicit patterns', async function() {
+        await makeRepository('Build/\n');
+        const entry = path.join(inPath, 'Build');
+        await withWatchers(inPath, [], async ({ watch, actual, barrier, excluded }) => {
+          await expectReported(actual, inPath, 'Build');
+          await watch.updateExcludedPatterns(['!Build']);
+          await barrier();
+          await remove(entry);
+          await fsp.mkdir(entry);
+          await barrier();
+          await watch.updateExcludedPatterns([]);
+          await barrier();
+          await excluded(entry, nsfw.actions.DELETED, () => remove(entry));
+        }, inPath, { respectGitignore: true, gitignoreConfig: { ignoreCase: false } });
       });
 
       it('follows the changes of an ignore file', async function() {

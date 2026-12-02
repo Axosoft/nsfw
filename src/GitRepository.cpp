@@ -235,6 +235,13 @@ bool isSafeDirectory(const std::string &root, const std::vector<std::string> &co
   return false;
 }
 
+#if defined(_WIN32)
+bool sameShare(const std::string &path, const std::string &root) {
+  const size_t length = rootLength(path);
+  return length > 0 && rootLength(root) == length && startsWith(root, path.substr(0, length), false);
+}
+#endif
+
 // Whether a path read from a repository's files stays on this machine: on Windows a UNC path would have the lookup
 // authenticate to another one, unless the repository itself is on that share.
 bool isLocal(const std::string &path, const std::string &root) {
@@ -250,8 +257,7 @@ bool isLocal(const std::string &path, const std::string &root) {
   if (!startsWith(path, "//?/UNC/", false) && (startsWith(path, "//?/", true) || startsWith(path, "//./", true))) {
     return false;
   }
-  const size_t length = rootLength(path);
-  return length > 0 && rootLength(root) == length && startsWith(root, path.substr(0, length), false);
+  return sameShare(path, root);
 #else
   (void)path;
   (void)root;
@@ -262,10 +268,23 @@ bool isLocal(const std::string &path, const std::string &root) {
 
 }
 
+bool isLocalGitignorePath(const std::string &path, const std::string &root) {
+#if defined(_WIN32)
+  auto isUnc = [](const std::string &value) {
+    return startsWith(value, "//?/UNC/", false) ||
+      (startsWith(value, "//", true) && !startsWith(value, "//?/", true) && !startsWith(value, "//./", true));
+  };
+  if (isUnc(path)) {
+    return isUnc(root) && sameShare(comparable(path, CASE_SENSITIVE), join(comparable(root, CASE_SENSITIVE), ""));
+  }
+#endif
+  return isLocal(path, root);
+}
+
 // The closest directory with a .git (a directory, or a file pointing to one, as in a worktree or a submodule) at or
 // above the watched path, if the user can trust it as git does, with the ignore files that don't change with the paths
 // below it.
-bool findGitRepository(const std::string &watchedPath, GitRepository &repository) {
+bool findGitRepository(const std::string &watchedPath, const GitignoreConfig &config, GitRepository &repository) {
   std::string root = watchedPath;
   EntryKind dotGit = EntryKind::UNKNOWN;
 #if !defined(_WIN32)
@@ -325,7 +344,15 @@ bool findGitRepository(const std::string &watchedPath, GitRepository &repository
     }
   }
   repository.root = root;
-  repository.infoExcludePath = commonDirectory.empty() ? "" : commonDirectory + "/info/exclude";
+  if (config.infoExcludePath) {
+    repository.infoExcludePath = isLocalGitignorePath(*config.infoExcludePath, root) ? *config.infoExcludePath : "";
+  } else if (!commonDirectory.empty()) {
+    repository.infoExcludePath = commonDirectory + "/info/exclude";
+  }
+  if (config.excludesFilePath) {
+    repository.excludesFilePath = isLocalGitignorePath(*config.excludesFilePath, root) ? *config.excludesFilePath : "";
+    return true;
+  }
 
   // As git reads them, the later ones winning: the system and user config files, then the repository's.
   std::vector<std::string> configs = globalConfigs;

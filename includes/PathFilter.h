@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "FilterPaths.h"
+#include "GitRepository.h"
 #include "GitignoreRules.h"
 
 struct FilterOptions {
@@ -19,6 +20,7 @@ struct FilterOptions {
   // Whether the ignore files of the git repository the watched path is in apply: its .gitignore files, its
   // info/exclude and the user's excludes file (core.excludesFile).
   bool respectGitignore = false;
+  GitignoreConfig gitignoreConfig;
 };
 
 // Whether a path below the watched one is ignored, by the excluded patterns or by git's ignore files. Paths are
@@ -141,6 +143,12 @@ private:
     // Whether it, or a directory it is in, is ignored, as asked for the tree or not.
     Answer ignored[2] = { Answer::UNKNOWN, Answer::UNKNOWN };
   };
+
+  struct SeenEntry {
+    Kind kind;
+    // Keep the spelling when the filesystem key would lose case that affects Git matching.
+    std::string spelling;
+  };
   // Beyond it, what is known about the directories is dropped.
   static constexpr size_t MAX_DIRECTORIES = 10000;
 
@@ -160,12 +168,14 @@ private:
   void markStaleBelow(const std::string &entry);
   void moveBelow(const std::string &from, const std::string &to);
   void refreshIgnoreFileOf(const std::string &entry);
+  bool matchesInfoExcludeName(const std::string &name) const;
+  bool matchesInfoExclude(const std::string &directory, const std::string &name) const;
   void markInfoExcludeIfBelow(const std::string &directory, const std::string &name);
   bool splitTrailing(std::string &directory, std::string &name) const;
   bool judge(const std::string &directory, const std::string &name, Kind kind, bool gone, bool tree,
     bool *replacedReported);
   bool isAncestorIgnored(const std::string &path, bool tree);
-  std::string relativeOf(const std::string &key) const;
+  std::string relativeOf(const std::string &path) const;
   bool tellsKindsApart(const std::string &relative);
   DirectoryState &directoryOf(const std::string &directory);
   // Everything that what is known about the directories depends on changing calls it: the rules in force or applied,
@@ -173,18 +183,19 @@ private:
   void invalidateDirectories() { mDirectoriesStale = true; }
   void startJudging();
   void dropSeenBelow(const std::string &key);
-  void moveSeenBelow(const std::string &fromKey, const std::string &toKey);
+  void moveSeenBelow(const std::string &from, const std::string &to);
   void seenMoved(const std::string &fromDirectory, const std::string &fromName, const std::string &toDirectory,
     const std::string &toName);
   bool isIgnoredBelowWatched(const std::string &relative, bool isDirectory, bool tree = false);
   bool isIgnoredBy(const std::string &relative, bool isDirectory, bool applied, bool conservative);
   const CachedRules &rulesOf(const std::string &directory);
   std::string ignoreFileOf(const std::string &directory) const;
-  void loadRepository();
+  void loadRepository(const GitignoreConfig &config);
 
   std::atomic<bool> mActive{false};
   std::atomic<uint64_t> mGeneration{0};
   bool mCaseSensitive = true;
+  bool mGitignoreCaseSensitive = true;
 
   // The watched path, '/' separated, and the directory the ignore files' paths are relative to: the root of the
   // repository with respectGitignore, the watched path otherwise.
@@ -208,13 +219,15 @@ private:
   // '/' separated, empty if there is none to read.
   std::string mExcludesFilePath;
   std::string mInfoExcludePath;
+  std::string mInfoExcludeEventPath;
+  std::string mInfoExcludeName;
   // The rules of the .gitignore in each directory read, by the key of its path relative to mBase ("" for mBase
   // itself), empty for one without. Ordered, so a directory's entries and the ones below it are a range.
   std::map<std::string, CachedRules> mDirectoryRules;
   // What the paths only rules for directories match were when last seen, by their keys, for when they are gone, see
   // judge(). Dropped and moved along with the rules below them, see dropBelow() and moveBelow(), and looked up again
   // once the patterns tell their kinds apart again, see setPatterns().
-  std::map<std::string, Kind> mSeenKinds;
+  std::map<std::string, SeenEntry> mSeenKinds;
   // By the keys of the directories' paths relative to mBase. Pointers to their elements stay valid while more are
   // added, which judging does as it goes.
   std::unordered_map<std::string, DirectoryState> mDirectories;

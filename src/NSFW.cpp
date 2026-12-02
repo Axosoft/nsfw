@@ -247,6 +247,58 @@ static Napi::Array toJsArray(Napi::Env env, const std::vector<std::string> &path
   return pathArray;
 }
 
+#if defined(_WIN32)
+static bool isAbsoluteGitignorePath(const std::string &path) {
+  const bool extended = filterpaths::startsWith(path, "//?/", true);
+  const size_t drive = extended ? 4 : 0;
+  if (path.size() > drive + 2 && path[drive + 1] == ':' && path[drive + 2] == '/') {
+    const char letter = path[drive];
+    return (letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z');
+  }
+  if (filterpaths::startsWith(path, "//?/Volume{", false)) {
+    return path.find("}/", 11) != std::string::npos;
+  }
+  const bool unc = extended ? filterpaths::startsWith(path, "//?/UNC/", false) :
+    filterpaths::startsWith(path, "//", true) && !filterpaths::startsWith(path, "//./", true);
+  if (!unc) return false;
+  const size_t host = extended ? 8 : 2;
+  const size_t share = path.find('/', host);
+  return share != std::string::npos && share > host && share + 1 < path.size() && path[share + 1] != '/';
+}
+#else
+static bool isAbsoluteGitignorePath(const std::string &path) {
+  return filterpaths::isAbsolute(path);
+}
+#endif
+
+static std::optional<std::string> gitignorePathOption(const Napi::Object &config, const char *name) {
+  const Napi::Value value = config.Get(name);
+  if (value.IsUndefined()) return std::nullopt;
+  if (value.IsNull()) return std::string();
+  if (value.IsString()) {
+    std::string path = filterpaths::toGeneric(value.As<Napi::String>().Utf8Value());
+    if (path.find('\0') == std::string::npos && isAbsoluteGitignorePath(path)) return path;
+  }
+  throw Napi::TypeError::New(config.Env(),
+    std::string("options.gitignoreConfig.") + name + " must be an absolute path or null.");
+}
+
+static GitignoreConfig readGitignoreConfig(const Napi::Value &value) {
+  if (!value.IsObject() || value.IsArray() || value.IsFunction()) {
+    throw Napi::TypeError::New(value.Env(), "options.gitignoreConfig must be an object.");
+  }
+  const Napi::Object config = value.As<Napi::Object>();
+  const Napi::Value ignoreCase = config.Get("ignoreCase");
+  if (!ignoreCase.IsUndefined() && !ignoreCase.IsBoolean()) {
+    throw Napi::TypeError::New(value.Env(), "options.gitignoreConfig.ignoreCase must be a boolean.");
+  }
+  GitignoreConfig result;
+  if (ignoreCase.IsBoolean()) result.ignoreCase = ignoreCase.As<Napi::Boolean>().Value();
+  result.infoExcludePath = gitignorePathOption(config, "infoExcludePath");
+  result.excludesFilePath = gitignorePathOption(config, "excludesFilePath");
+  return result;
+}
+
 const char *const NSFW::EVENT_CALLBACK_KEY = "__nsfwEventCallback";
 const char *const NSFW::ERROR_CALLBACK_KEY = "__nsfwErrorCallback";
 
@@ -339,6 +391,11 @@ NSFW::NSFW(const Napi::CallbackInfo &info):
     }
     if (maybeRespectGitignore.IsBoolean()) {
       mFilterOptions.respectGitignore = maybeRespectGitignore.As<Napi::Boolean>().Value();
+    }
+
+    const Napi::Value gitignoreConfig = options.Get("gitignoreConfig");
+    if (!gitignoreConfig.IsUndefined()) {
+      mFilterOptions.gitignoreConfig = readGitignoreConfig(gitignoreConfig);
     }
 
     // recursive: internal, the JavaScript layer sets it to watch a single file.
@@ -798,6 +855,12 @@ Napi::Value NSFW::ExcludedPatterns() {
 static Napi::Value ReadBufferBytes(const Napi::CallbackInfo &info) {
   return Napi::Number::New(info.Env(), static_cast<double>(Watcher::testBufferBytes()));
 }
+
+static Napi::Value IsLocalGitignorePath(const Napi::CallbackInfo &info) {
+  return Napi::Boolean::New(info.Env(), isLocalGitignorePath(
+    filterpaths::toGeneric(info[0].As<Napi::String>().Utf8Value()),
+    filterpaths::toGeneric(info[1].As<Napi::String>().Utf8Value())));
+}
 #endif
 
 Napi::Value NSFW::InstanceCount(const Napi::CallbackInfo &info) {
@@ -850,6 +913,11 @@ Napi::Object NSFW::Init(Napi::Env env, Napi::Object exports) {
     nsfwConstructor.DefineProperty(Napi::PropertyDescriptor::Function(
       "getReadBufferBytes",
       &ReadBufferBytes,
+      napi_static
+    ));
+    nsfwConstructor.DefineProperty(Napi::PropertyDescriptor::Function(
+      "isLocalGitignorePath",
+      &IsLocalGitignorePath,
       napi_static
     ));
   #endif

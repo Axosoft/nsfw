@@ -13,6 +13,7 @@
 #include "../SingleshotSemaphore.h"
 #include "../PathFilter.h"
 #include "../Queue.h"
+#include "../WatchError.h"
 
 class Watcher
 {
@@ -22,7 +23,7 @@ class Watcher
     ~Watcher();
 
     bool isRunning() const { return mRunning; }
-    std::string getError();
+    WatchError getError();
     void updateExcludedPaths(const std::vector<std::wstring> &excludedPaths);
     // Waits for the watcher thread to handle the reads that completed before this call, see the definition.
     void flush();
@@ -38,7 +39,8 @@ class Watcher
     void start();
     void stop();
 
-    void setError(const std::string &error);
+    void setError(const std::string &message, WatchErrorReason reason = WatchErrorReason::BACKEND_ERROR);
+    WatchErrorReason readFailureReason(DWORD error);
     void eventCallback(DWORD errorCode, DWORD numBytes);
     void handleEvents();
     bool sampleHandled(uint64_t &reads, bool &pendingRename);
@@ -77,7 +79,7 @@ class Watcher
     SingleshotSemaphore mIsRunningSemaphore;
     mutable std::mutex mErrorMutex;
     mutable std::mutex mHandleMutex;
-    std::string mError;
+    WatchError mError;
     std::wstring mWatchedPath;
 
     const std::wstring mPath;
@@ -94,9 +96,9 @@ class Watcher
     std::vector<BYTE> mReadBuffer, mWriteBuffer;
 #ifdef NSFW_TEST_FAULTS_1
     // NSFW_TEST_READ_FAULT, read when the watcher is created: network-sync and network-async fail the reads of a
-    // buffer larger than a share takes, at once or on completion, as a share does; later-async fails every read after
-    // the first on completion, so the failure comes once the watcher has started.
-    enum class TestFault { NONE, NETWORK_SYNC, NETWORK_ASYNC, LATER_ASYNC };
+    // buffer larger than a share takes, at once or on completion, as a share does; later-async and later-overflow
+    // fail reads after the first on completion so the failure comes once the watcher has started.
+    enum class TestFault { NONE, NETWORK_SYNC, NETWORK_ASYNC, LATER_ASYNC, LATER_OVERFLOW };
     static TestFault readTestFault();
     const TestFault mTestFault = readTestFault();
     unsigned mTestReads = 0;

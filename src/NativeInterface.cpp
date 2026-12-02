@@ -55,7 +55,7 @@ NativeInterface::~NativeInterface() {
   mQueue->setSymlinks(nullptr);
 }
 
-std::string NativeInterface::getError() {
+WatchError NativeInterface::getError() {
   return mNativeInterface->getError();
 }
 

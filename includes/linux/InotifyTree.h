@@ -22,6 +22,7 @@
 #include <mutex>
 
 #include "../PathFilter.h"
+#include "../WatchError.h"
 
 /**
  * void EmitCreatedEvent(std::string directory, std::string file, PathFilter::Kind kind);
@@ -50,7 +51,7 @@ public:
     std::shared_ptr<PathFilter> filter, std::function<void()> errorRecorded, LinkFound linkFound = nullptr);
 
   void addDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent = nullptr);
-  std::string getError();
+  WatchError getError();
   bool getPath(std::string &out, int wd);
   bool hasErrored();
   bool isRootAlive();
@@ -69,7 +70,7 @@ public:
   void removeMovedDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent);
   bool renameDirectory(int fromWd, std::string fromName, int toWd, std::string toName,
     EmitCreatedEvent emitCreatedEvent, const ReportMove &reportMove);
-  void setError(const std::string &error);
+  void setError(const WatchError &error);
   void watchIgnored(int wd);
   bool isQuarantined(int wd, uint32_t mask);
   void finishRead(int eventsRead, size_t bytesRead);
@@ -321,15 +322,15 @@ private:
   void findStaleLinksByTarget(std::map<Directory, int> &stale, EmitCreatedEvent emitCreatedEvent);
   bool discardStaleLinkAt(const PhysicalExclusion &excluded, const std::string &path, const Directory &identity,
     int watchDescriptor, EmitCreatedEvent emitCreatedEvent);
-  bool leadsToWatchedDirectory();
-  bool isWatchedPathGone();
+  enum class WatchedPathStatus { SAME_DIRECTORY, CHANGED, UNAVAILABLE };
+  WatchedPathStatus watchedPathStatus() const;
 
   // mError: the event loop thread records errors while it handles events, and so do the threads that add watches outside it
   // (the initial scan on start, updateExcludedPaths()). The delivery thread reads it in getError(), and any thread
   // calling hasErrored() (the event loop thread before handling each read and while idle, the delivery thread,
   // inotifyInit() on the others) records the root path error there. Nothing else is locked while holding this mutex,
   // so it can't take part in a lock order problem with the event loop mutex.
-  std::string mError;
+  WatchError mError;
   std::mutex mErrorMutex;
   std::function<void()> mErrorRecorded;
   const int mInotifyInstance;

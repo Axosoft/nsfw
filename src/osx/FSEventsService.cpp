@@ -913,19 +913,19 @@ void FSEventsService::dispatch(EventType action, std::string path, Kinds kinds) 
   mQueue->enqueue(action, directory, name, "", "", kinds.filter, kinds.reported);
 }
 
-std::string FSEventsService::getError() {
+WatchError FSEventsService::getError() {
   if (mRootChanged) {
-    return "Service shutdown: root path changed (renamed or deleted)";
+    return {"Service shutdown: root path changed (renamed or deleted)", WatchErrorReason::ROOT_CHANGED};
   }
   switch (mLostEvents.load()) {
     case LostEvents::DROPPED:
-      return "FSEvents dropped events, events were lost";
+      return {"FSEvents dropped events, events were lost", WatchErrorReason::EVENTS_LOST};
     case LostEvents::COALESCED:
-      return "FSEvents coalesced the events of a directory tree, events were lost";
+      return {"FSEvents coalesced the events of a directory tree, events were lost", WatchErrorReason::EVENTS_LOST};
     case LostEvents::NONE:
       break;
   }
-  return "Service shutdown unexpectedly";
+  return {"Service shutdown unexpectedly"};
 }
 
 bool FSEventsService::hasErrored() {

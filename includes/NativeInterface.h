@@ -14,6 +14,7 @@ using NativeImplementation = InotifyService;
 
 #include "PathFilter.h"
 #include "Queue.h"
+#include "WatchError.h"
 #include <vector>
 #include <future>
 
@@ -25,7 +26,7 @@ public:
     std::shared_ptr<EventQueue> queue);
   ~NativeInterface();
 
-  std::string getError();
+  WatchError getError();
   bool hasErrored();
   bool isWatching();
   std::future<bool> updateExcludedPaths(const std::vector<std::string> &excludedPaths);

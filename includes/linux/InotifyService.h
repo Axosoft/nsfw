@@ -7,6 +7,7 @@
 #include "../PathFilter.h"
 #include "../Queue.h"
 #include "../SymlinkIndex.h"
+#include "../WatchError.h"
 #include <memory>
 #include <queue>
 #include <map>
@@ -21,7 +22,7 @@ public:
   InotifyService(std::shared_ptr<EventQueue> queue, std::string path, const std::vector<std::string> &excludedPaths,
     std::shared_ptr<PathFilter> filter, std::shared_ptr<SymlinkIndex> symlinks);
 
-  std::string getError();
+  WatchError getError();
   bool hasErrored();
   bool isWatching();
   std::future<bool> updateExcludedPaths(const std::vector<std::string> &excludedPaths);
@@ -55,7 +56,7 @@ private:
   void removeMovedDirectory(int wd, std::string name);
   void rename(int fromWd, std::string fromName, int toWd, std::string toName);
   void renameDirectory(int fromWd, std::string fromName, int toWd, std::string toName);
-  void setError(const std::string &error);
+  void setError(const WatchError &error);
   void noteEntry(int wd, const std::string &directory, const std::string &name, bool replaced);
   void noteMove(int fromWd, const std::string &fromPath, const std::string &fromName, int toWd,
     const std::string &toPath, const std::string &toName);

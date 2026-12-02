@@ -12,7 +12,7 @@ class Controller {
     Controller(std::shared_ptr<EventQueue> queue, const std::string &path, const std::vector<std::string> &excludedPaths,
       std::shared_ptr<PathFilter> filter, bool recursive = true);
 
-    std::string getError();
+    WatchError getError();
     bool hasErrored();
     bool isWatching();
     void updateExcludedPaths(const std::vector<std::string> &excludedPaths);

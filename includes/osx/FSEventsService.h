@@ -4,6 +4,7 @@
 #include "FSEventsBarrier.h"
 #include "RunLoop.h"
 #include "../Queue.h"
+#include "../WatchError.h"
 
 #include <CoreServices/CoreServices.h>
 #include <time.h>
@@ -50,7 +51,7 @@ public:
     const FSEventStreamEventFlags eventFlags[],
     const FSEventStreamEventId eventIds[]
   );
-  std::string getError();
+  WatchError getError();
   bool hasErrored();
   bool isWatching();
   // The run loop thread ended: on its own it can't report anything anymore, which hasErrored() tells.

@@ -42,6 +42,26 @@ async function watch(): Promise<void> {
   await nsfw('/watched', () => {}, { nativeBinding: '/app/resources/nsfw.node' });
   const addon: nsfw.NativeAddon = class {} as unknown as nsfw.NativeAddon;
   await nsfw('/watched', () => {}, { nativeBinding: addon });
+  await nsfw('/watched', () => {}, {
+    errorCallback(error: Error, details) {
+      const { reason }: nsfw.WatchErrorDetails = details;
+      const classified: nsfw.WatchErrorReason = reason;
+      switch (classified) {
+        case 'root-changed':
+        case 'events-lost':
+        case 'backend-error':
+          void error;
+          break;
+        default: {
+          const unreachable: never = classified;
+          void unreachable;
+        }
+      }
+    }
+  });
+  // @ts-expect-error Only published reasons are accepted.
+  const unknownReason: nsfw.WatchErrorReason = 'unknown';
+  void unknownReason;
 
   const started: Promise<void> = watcher.start();
   await started;

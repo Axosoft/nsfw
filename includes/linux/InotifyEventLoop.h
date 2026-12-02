@@ -4,6 +4,7 @@
 #include "InotifyService.h"
 #include "InotifyTree.h"
 #include "../SingleshotSemaphore.h"
+#include "../WatchError.h"
 
 #include <sys/inotify.h>
 #include <stdlib.h>
@@ -66,15 +67,15 @@ private:
     std::chrono::steady_clock::time_point giveUpAt;
   };
 
-  ssize_t readBuffer(char *buffer, std::string &error);
-  bool handleBuffer(char *buffer, ssize_t bytesRead, int &eventsRead, std::string &error);
+  ssize_t readBuffer(char *buffer, WatchError &error);
+  bool handleBuffer(char *buffer, ssize_t bytesRead, int &eventsRead, WatchError &error);
   void abandonRename();
   int renameWait();
   void giveUpOnExpiredRename();
   ssize_t readEvents(char *buffer, std::unique_lock<std::mutex> *loopLock = nullptr);
   void finishBatch(int eventsRead);
   int waitForEvents(int timeout);
-  void endRun(const std::string &error);
+  void endRun(const WatchError &error);
 
 #ifdef NSFW_TEST_SLOW_1
   void runTestHook(const inotify_event *event);

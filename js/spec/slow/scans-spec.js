@@ -245,7 +245,7 @@ describe('inotify scans (slow)', { skip: process.platform !== 'linux' }, functio
     });
   });
 
-  it('reports the move of a directory whose old parent moves into it in the same read', async function() {
+  it('reports a directory moved out of an excluded path even when its old parent moves into it', async function() {
     // Excluded, so the move scans it in again at its new path, and finds its old parent there.
     const excludedPath = path.join(watchedPath, 'parent', 'moving');
     await mkdirp(excludedPath);
@@ -255,9 +255,8 @@ describe('inotify scans (slow)', { skip: process.platform !== 'linux' }, functio
         await fsp.rename(path.join(watchedPath, 'parent', 'moving'), path.join(watchedPath, 'moved'));
         await fsp.rename(path.join(watchedPath, 'parent'), path.join(watchedPath, 'moved', 'parent'));
       });
-      await waitFor(events, event => event.action === nsfw.actions.RENAMED &&
-        event.directory === path.join(watchedPath, 'parent') && event.oldFile === 'moving' &&
-        event.newDirectory === watchedPath && event.newFile === 'moved', 'rename');
+      await waitFor(events, event => event.action === nsfw.actions.CREATED &&
+        event.directory === watchedPath && event.file === 'moved', 'creation at the included path');
       const insidePath = path.join(watchedPath, 'moved', 'parent', 'inside.file');
       await fsp.writeFile(insidePath, 'Inside');
       await waitFor(events, event => event.action === nsfw.actions.CREATED &&

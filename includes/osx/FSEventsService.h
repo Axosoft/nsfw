@@ -142,8 +142,7 @@ private:
   bool lookUpReported(const std::string &path, uint64_t &inode);
   void noteReported(const std::string &path, uint64_t inode);
   void splitFilePath(std::string &directory, std::string &name, const std::string &path);
-  bool isExcluded(std::string filePath);
-  bool isExcludedDirectory(const std::string &directory);
+  bool isExcluded(const std::string &path);
   bool isOutsideChildren(const char *filePath) const;
   CFStringCompareFlags pathCompareFlags() const;
   std::vector<CFStringRef> createExcludedPaths(const std::vector<std::string> &excludedPaths) const;

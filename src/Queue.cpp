@@ -253,10 +253,14 @@ void EventQueue::judgeDerived(uint64_t eventEpoch, const SymlinkIndex::Derived &
     return;
   }
   std::shared_ptr<PathFilter> filter;
+  ExcludesEntry excludesEntry;
   {
     std::lock_guard<std::mutex> lock(mFilterMutex);
     filter = mFilter;
+    excludesEntry = mSymlinkExclusions;
   }
+  if (excludesEntry && (excludesEntry(derived.directory, derived.name) ||
+    excludesEntry(derived.targetDirectory, derived.targetName))) return;
   if (filter && filter->isActive() && (
     filter->isIgnored(derived.directory, derived.name, PathFilter::Kind::FILE) ||
     filter->isIgnored(derived.targetDirectory, derived.targetName, PathFilter::Kind::FILE)
@@ -344,6 +348,25 @@ void EventQueue::setFilter(std::shared_ptr<PathFilter> filter, bool watcherNotes
 void EventQueue::setSymlinks(std::shared_ptr<SymlinkIndex> symlinks) {
   std::lock_guard<std::mutex> lock(mFilterMutex);
   mSymlinks = std::move(symlinks);
+}
+
+void EventQueue::setSymlinkExclusions(ExcludesEntry excludesEntry) {
+  std::lock_guard<std::mutex> lock(mFilterMutex);
+  mSymlinkExclusions = std::move(excludesEntry);
+}
+
+void EventQueue::refreshExcludedLink(const std::string &directory, const std::string &name) {
+  if (mOverflowed) return;
+  std::shared_ptr<SymlinkIndex> symlinks;
+  ExcludesEntry excludesEntry;
+  {
+    std::lock_guard<std::mutex> lock(mFilterMutex);
+    symlinks = mSymlinks;
+    excludesEntry = mSymlinkExclusions;
+  }
+  if (symlinks && (!excludesEntry || !excludesEntry(directory, ""))) {
+    symlinks->refreshExcludedLink(directory, name);
+  }
 }
 
 void EventQueue::pause() {

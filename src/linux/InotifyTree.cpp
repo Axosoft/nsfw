@@ -1658,6 +1658,11 @@ bool InotifyTree::isExcluded(const std::string &path) const {
   return path != mWatchedPath && mExcluded.count(path) > 0;
 }
 
+bool InotifyTree::isExcludedEntry(const std::string &directory, const std::string &name) const {
+  return isRootExcluded() ||
+    (mExcludedNames.count(name) > 0 && isExcluded(InotifyNode::createFullPath(directory, name)));
+}
+
 // Where the names below ancestor start in path, the end of path if it is ancestor itself, 0 if neither.
 static size_t findNamesBelow(const std::string &path, const std::string &ancestor) {
   const size_t length = ancestor == "/" ? 0 : ancestor.size();

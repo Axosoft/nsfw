@@ -455,6 +455,40 @@ describe('Symlinked files', function() {
     assert.deepStrictEqual(events.filter(event => event.directory === directory), [], JSON.stringify(events));
   });
 
+  for (const [label, relativeDirectory, name, excludedName] of [
+    ['root', '', 'link', 'link'],
+    ['nested', 'nested', 'link', 'link'],
+    ['case-insensitive non-ASCII path', '', 'Å-link', 'å-link']
+  ]) {
+    it(`follows a symlink created while excluded after re-inclusion (${label})`, async function(t) {
+      if (name !== excludedName) {
+        try {
+          await fsp.access(path.join(inPath, 'TARGET.file'));
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          t.skip('the filesystem tells names apart by case');
+          return;
+        }
+      }
+      const directory = path.join(inPath, relativeDirectory);
+      const link = path.join(directory, name);
+      const linkEvents = () => events.filter(event => event.directory === directory && event.file === name);
+      await fsp.mkdir(directory, { recursive: true });
+      await watchTree({ excludedPaths: [path.join(directory, excludedName)] });
+      await fsp.symlink(target, link, 'file');
+      await barrier(events, inPath);
+      await modify(target);
+      await barrier(events, inPath);
+      assert.deepStrictEqual(linkEvents(), [], JSON.stringify(events));
+
+      await watch.updateExcludedPaths([]);
+      await settle();
+      await modify(target);
+      await barrier(events, inPath);
+      assert.ok(linkEvents().some(event => event.action === MODIFIED && event.kind === FILE), JSON.stringify(events));
+    });
+  }
+
   it('reports a target removed with its directory and created again once each, in order', async function() {
     const directory = path.join(inPath, 'dir');
     await fsp.mkdir(directory);

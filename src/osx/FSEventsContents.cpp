@@ -20,7 +20,7 @@ void FSEventsService::createContents(const std::string &directory, uint64_t inod
     pending.pop_back();
     std::string parent, name;
     splitFilePath(parent, name, current.path);
-    if (isExcludedDirectory(current.path) || (mFilter && mFilter->isDirectoryIgnored(parent, name))) {
+    if (isExcluded(current.path) || (mFilter && mFilter->isDirectoryIgnored(parent, name))) {
       continue;
     }
     // A directory queued for scanning or any of its ancestors may have been replaced meanwhile.
@@ -55,8 +55,13 @@ void FSEventsService::createContents(const std::string &directory, uint64_t inod
       // A descriptor can stay open after its directory has moved outside the watch.
       char openedPath[PATH_MAX];
       if (fcntl(descriptor, F_GETPATH, openedPath) != 0 || current.path != openedPath ||
-        isExcludedDirectory(current.path)) {
+        isExcluded(current.path)) {
         break;
+      }
+      if (isExcluded(child)) {
+        if (S_ISLNK(file.st_mode)) mQueue->refreshExcludedLink(current.path, name);
+        noteReported(child, file.st_ino);
+        continue;
       }
       uint64_t reported;
       if (!lookUpReported(child, reported) || reported != (uint64_t)file.st_ino) {

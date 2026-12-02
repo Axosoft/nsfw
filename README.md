@@ -147,18 +147,47 @@ its `.gitignore` files (including the ones above the watched directory), its `in
 the watched directory apply while watching, as long as their events are watched (not when `.git` is itself excluded,
 for `info/exclude`); the other files are read when the watcher starts. As in git, a `.gitignore` that is a symlink or
 larger than 100 MB is skipped, and the ignore files never exclude a `.git` directory or anything in it. The watched
-directory is never excluded either. Outside a repository it has no effect. `excludedPatterns` take precedence over the
-ignore files. Set when the watcher is created. Default `false`. Not supported: `include` directives and the
-`GIT_CONFIG_*` environment variables (only `/etc/gitconfig`, not on Windows, `$XDG_CONFIG_HOME/git/config`,
-`~/.gitconfig` and the repository's config are read for `core.excludesFile`), and nested repositories, which the outer
-repository's rules apply to as well. Unlike git, a symlink to a directory counts as a directory for patterns that only
-match directories, since the watcher follows it.
-Case is ignored for ASCII letters only on case-insensitive filesystems. As git's `safe.directory` check, a repository
-another user owns (under `sudo`, another than the one who ran it) is ignored unless `safe.directory` in the system or
+directory is never excluded either. Outside a repository it has no effect. `excludedPatterns` take precedence over
+the ignore files. Among Git's files, the nearest `.gitignore` wins, followed by parent `.gitignore` files, then
+`info/exclude`, then the user excludes file. Set when the watcher is created. Default `false`. Nested repositories
+use the outer repository's rules. A symlink to a directory counts as a directory for patterns that only match
+directories, since the watcher follows it.
+As with Git's `safe.directory` check, a repository another user owns (under `sudo`, another than the one who ran it)
+is ignored unless `safe.directory` in the system or
 user config trusts it; on Windows the owner is the user's SID, or the Administrators group they are a member of, as
 git checks it, and paths to another machine read from the repository's files are refused. Nor is a repository looked
 for on another filesystem than the watched path's, except on Windows. Only `/etc/gitconfig` (not on Windows),
 `$XDG_CONFIG_HOME/git/config` and `~/.gitconfig` are read for `safe.directory`.
+- gitignoreConfig: optional effective settings for a trusted checkout. Applies to a watched directory with
+  `respectGitignore: true`. Each omitted or `undefined` field uses the watcher's default.
+
+  ```ts
+  interface GitignoreConfig {
+    ignoreCase?: boolean;
+    infoExcludePath?: string | null;
+    excludesFilePath?: string | null;
+  }
+  ```
+
+  Resolve the values in the checkout's Git context, with the same configuration and environment used for Git
+  commands. Use `git config --type=bool --get core.ignorecase` (unset means `false`) and
+  `git rev-parse --path-format=absolute --git-path info/exclude`, which resolves the shared file in a linked worktree.
+  Use `git config --type=path --get core.excludesFile` for the user excludes file. Resolve any relative setting
+  against the directory Git uses and, if unset, use `$XDG_CONFIG_HOME/git/ignore` or `$HOME/.config/git/ignore`
+  when `XDG_CONFIG_HOME` is unset or empty. Supply absolute filesystem paths, or `null` to skip either file. On
+  Windows, paths must use a drive, volume GUID or UNC share. Paths on other shares are skipped.
+
+  `ignoreCase` controls ASCII case matching for all Git ignore files. By default they follow the watched
+  filesystem's case behavior, which also governs `excludedPaths` and `excludedPatterns`. The default
+  `infoExcludePath` comes from repository discovery. For the default `excludesFilePath`, nsfw reads
+  `core.excludesFile` from `/etc/gitconfig` (except on Windows), the XDG Git config, `~/.gitconfig` and
+  the repository config, using the last configured value or the Git default path. This discovery skips includes
+  and `GIT_CONFIG_*` overrides.
+
+  For live changes to a supplied `infoExcludePath`, the watcher matches events at that entry. On POSIX it
+  resolves the deepest existing parent at startup, so the file can appear later beneath newly created directories.
+  Keep any symlinked parents pointed at the same location while watching. On Windows, use the watched directory's
+  spelling for junctions and symlinks.
 - followFileSymlinks: when `true`, macOS and Windows also follow the symlinks to files that were already in the
 watched directory when the watcher started, see [Symlinked files](#symlinked-files): `start()` walks the tree once,
 in the background. Default `false`: there only the symlinks that appear while watching are followed. No effect on

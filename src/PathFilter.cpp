@@ -5,14 +5,16 @@
 #if defined(_WIN32)
 #include <Windows.h>
 #else
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
-#include "../includes/GitRepository.h"
-
 namespace {
 
-const char *const IGNORE_FILE = ".gitignore";
+constexpr char IGNORE_FILE[] = ".gitignore";
 
 using namespace filterpaths;
 
@@ -21,6 +23,39 @@ ReadResult readRules(const std::string &path, PathFilter::Rules &rules, bool ign
   const ReadResult result = readFile(path, contents, ignoreFile);
   rules = result == ReadResult::READ ? parseGitignoreRules(contents) : PathFilter::Rules();
   return result;
+}
+
+std::string infoExcludeEventPath(const std::string &path) {
+#if defined(_WIN32)
+  // Only Win32 paths collapse dot segments before following reparse points.
+  return startsWith(path, "//?/", true) ? path : resolve("", path);
+#else
+  // Resolve only ancestors so replacements still match the configured entry.
+  std::string suffix = path.substr(path.rfind('/') + 1);
+  for (std::string directory = parentOf(path); !directory.empty(); directory = parentOf(directory)) {
+    struct stat configured;
+    if (stat(directory.c_str(), &configured) == 0) {
+      char resolved[PATH_MAX];
+      struct stat physical;
+      if (S_ISDIR(configured.st_mode) && realpath(directory.c_str(), resolved) && stat(resolved, &physical) == 0 &&
+        configured.st_dev == physical.st_dev && configured.st_ino == physical.st_ino) {
+        return join(resolved, suffix);
+      }
+      break;
+    }
+
+    // A dangling link or unresolved ".." can change the eventual location of the suffix.
+    if (errno != ENOENT || lstat(directory.c_str(), &configured) == 0 || errno != ENOENT) {
+      break;
+    }
+    const std::string name = directory.substr(directory.rfind('/') + 1);
+    if (name == "..") break;
+    if (!name.empty() && name != ".") {
+      suffix = join(name, suffix);
+    }
+  }
+  return path;
+#endif
 }
 
 }
@@ -36,7 +71,7 @@ PathFilter::PathFilter(const std::string &watchedPath, const FilterOptions &opti
   mCaseSensitive = pathconf(watchedPath.c_str(), _PC_CASE_SENSITIVE) > 0;
 #endif
   if (options.respectGitignore) {
-    loadRepository();
+    loadRepository(options.gitignoreConfig);
   }
   setPatterns(options.excludedPatterns);
   commitPatterns();
@@ -56,7 +91,7 @@ void PathFilter::setPatterns(const std::vector<std::string> &patterns) {
   std::vector<std::pair<std::string, std::string>> untracked;
   if (rules != mPatterns) {
     for (const auto &seen : mSeenKinds) {
-      std::string relative = relativeOf(seen.first);
+      std::string relative = relativeOf(seen.second.spelling.empty() ? seen.first : seen.second.spelling);
       if (!tellsKindsApart(relative)) {
         untracked.emplace_back(seen.first, std::move(relative));
       }
@@ -74,16 +109,13 @@ void PathFilter::setPatterns(const std::vector<std::string> &patterns) {
     // Gone, or a symlink leading nowhere: kept for its removal, as judge() keeps it.
     const Kind actual = kindOf(mWatchedPath, entry.second);
     if (actual != Kind::UNKNOWN) {
-      mSeenKinds[entry.first] = actual;
+      mSeenKinds.at(entry.first).kind = actual;
     }
   }
 }
 
-// The entry, relative to the watched path, that key is the key of in mSeenKinds, spelled as the key: what a
-// case-insensitive filesystem still finds and the rules still match. Every key is one of an entry below the watched
-// path, see judge().
-std::string PathFilter::relativeOf(const std::string &key) const {
-  return mWatchedRelative.empty() ? key : key.substr(keyOf(mWatchedRelative).size() + 1);
+std::string PathFilter::relativeOf(const std::string &path) const {
+  return mWatchedRelative.empty() ? path : path.substr(mWatchedRelative.size() + 1);
 }
 
 // Whether the rules in force tell its kinds apart, so judge() looks at what it is: only rules for directories match
@@ -128,12 +160,13 @@ uint64_t PathFilter::commit(uint64_t upTo) {
 
 // Reads the ignore files of the repository the watched path is in that don't change with the paths below it, see
 // findGitRepository(). Outside a trusted repository the ignore files don't apply.
-void PathFilter::loadRepository() {
+void PathFilter::loadRepository(const GitignoreConfig &config) {
   GitRepository repository;
-  if (!findGitRepository(mWatchedPath, repository)) {
+  if (!findGitRepository(mWatchedPath, config, repository)) {
     return;
   }
   mGitignore = true;
+  mGitignoreCaseSensitive = config.ignoreCase ? !*config.ignoreCase : mCaseSensitive;
   mBase = repository.root;
   mWatchedRelative = mWatchedPath.size() > mBase.size() ? mWatchedPath.substr(join(mBase, "").size()) : "";
   auto readOnce = [this](CachedRules &cached, const std::string &path) {
@@ -144,6 +177,8 @@ void PathFilter::loadRepository() {
   };
   mInfoExcludePath = repository.infoExcludePath;
   if (!mInfoExcludePath.empty()) {
+    mInfoExcludeEventPath = comparable(config.infoExcludePath ? infoExcludeEventPath(mInfoExcludePath) : mInfoExcludePath);
+    mInfoExcludeName = mInfoExcludeEventPath.substr(mInfoExcludeEventPath.rfind('/') + 1);
     readOnce(mInfoExclude, mInfoExcludePath);
   }
   mExcludesFilePath = repository.excludesFilePath;
@@ -400,7 +435,7 @@ bool PathFilter::isIgnoredBy(const std::string &relative, bool isDirectory, bool
     }
     const Rules &rules = applied ? cached.applied : cached.rules;
     if (!rules.empty()) {
-      match = matchGitignoreRules(rules, top ? path : path.substr(slash + 1), isDirectory, mCaseSensitive);
+      match = matchGitignoreRules(rules, top ? path : path.substr(slash + 1), isDirectory, mGitignoreCaseSensitive);
       if (match != GitignoreMatch::NONE) {
         return match == GitignoreMatch::IGNORED;
       }
@@ -423,7 +458,7 @@ bool PathFilter::isIgnoredBy(const std::string &relative, bool isDirectory, bool
     if (conservative && cached.failed && !cached.everRead) {
       return true;
     }
-    match = matchGitignoreRules(applied ? cached.applied : cached.rules, path, isDirectory, mCaseSensitive);
+    match = matchGitignoreRules(applied ? cached.applied : cached.rules, path, isDirectory, mGitignoreCaseSensitive);
   }
   return match == GitignoreMatch::IGNORED;
 }
@@ -470,7 +505,8 @@ bool PathFilter::isAncestorIgnored(const std::string &path, bool tree) {
 
 // directory: relative to mBase.
 PathFilter::DirectoryState &PathFilter::directoryOf(const std::string &directory) {
-  return mDirectories[keyOf(directory)];
+  // Two spellings can share a .gitignore file and still match different rules.
+  return mDirectories[mGitignore && mGitignoreCaseSensitive ? directory : keyOf(directory)];
 }
 
 // What is known about the directories goes once the rules, or what they were read for, changed, or while an ignore
@@ -511,22 +547,24 @@ bool PathFilter::judge(const std::string &directory, const std::string &name, Ki
   if (tree && kind == Kind::DIRECTORY) {
     return asDirectory;
   }
-  const std::string key = keyOf(toBase(path));
+  const std::string basePath = toBase(path);
+  const std::string key = keyOf(basePath);
+  const bool keepSpelling = mGitignore && mGitignoreCaseSensitive && !mCaseSensitive && basePath != key;
   const auto seen = mSeenKinds.find(key);
   if (!gone) {
     // There, as it is now, following a symlink as the watcher does.
     const Kind actual = kindOf(directory, name);
     if (actual != Kind::UNKNOWN) {
       // Seen as another kind: replaced since, its removal maybe not handled yet, or never announced (a rename over it).
-      if (replacedReported != NULL && seen != mSeenKinds.end() && seen->second != actual) {
-        *replacedReported = !(seen->second == Kind::DIRECTORY ? asDirectory : asFile);
+      if (replacedReported != NULL && seen != mSeenKinds.end() && seen->second.kind != actual) {
+        *replacedReported = !(seen->second.kind == Kind::DIRECTORY ? asDirectory : asFile);
       }
-      mSeenKinds[key] = actual;
+      mSeenKinds.insert_or_assign(key, SeenEntry{actual, keepSpelling ? basePath : std::string()});
       return actual == Kind::DIRECTORY ? asDirectory : asFile;
     }
     // Already gone: as below, kept for its removal, which then gets the same answer.
-    const Kind was = seen != mSeenKinds.end() ? seen->second : kind == Kind::FILE ? Kind::FILE : Kind::DIRECTORY;
-    mSeenKinds[key] = was;
+    const Kind was = seen != mSeenKinds.end() ? seen->second.kind : kind == Kind::FILE ? Kind::FILE : Kind::DIRECTORY;
+    mSeenKinds.insert_or_assign(key, SeenEntry{was, keepSpelling ? basePath : std::string()});
     return was == Kind::FILE ? asFile : asDirectory;
   }
   // Gone: judged as it was last seen, which is how its creation was judged. A stat now would find whatever replaced
@@ -535,7 +573,7 @@ bool PathFilter::judge(const std::string &directory, const std::string &name, Ki
   // pattern for directories (build/) while a removed node_modules often was there before watching.
   Kind was = kind;
   if (seen != mSeenKinds.end()) {
-    was = seen->second;
+    was = seen->second.kind;
     mSeenKinds.erase(seen);
   }
   return was == Kind::FILE ? asFile : asDirectory;
@@ -578,12 +616,13 @@ bool PathFilter::splitTrailing(std::string &directory, std::string &name) const 
 }
 
 bool PathFilter::mayChangeRules(const std::string &name, bool replaced) const {
-  bool maybeIgnoreFile = mCaseSensitive ? name == IGNORE_FILE : lower(name) == IGNORE_FILE;
+  if (!mGitignore || replaced) return mGitignore;
 #if defined(_WIN32)
   // Windows may report it by its short name, which only toEntry() expands.
-  maybeIgnoreFile = maybeIgnoreFile || mayBeShortName(name);
+  if (mayBeShortName(name)) return true;
 #endif
-  return mGitignore && (replaced || maybeIgnoreFile || name == "exclude");
+  return matchesInfoExcludeName(name) ||
+    (name.size() == sizeof(IGNORE_FILE) - 1 && startsWith(name, IGNORE_FILE, mCaseSensitive));
 }
 
 void PathFilter::entryChanged(const std::string &spelledDirectory, const std::string &spelledName, bool replaced) {
@@ -605,10 +644,8 @@ void PathFilter::entryChanged(const std::string &spelledDirectory, const std::st
     return;
   }
   std::lock_guard<std::mutex> lock(mMutex);
-  if (!mInfoExcludePath.empty() &&
-    comparable(join(withoutTrailingSeparators(toGeneric(directory)), name)) == comparable(mInfoExcludePath)) {
+  if (matchesInfoExclude(directory, name)) {
     refresh(mInfoExclude, fromGeneric(mInfoExcludePath), false, NULL);
-    return;
   }
 
   std::string entry;
@@ -666,13 +703,23 @@ void PathFilter::refreshIgnoreFileOf(const std::string &entry) {
   }
 }
 
+bool PathFilter::matchesInfoExcludeName(const std::string &name) const {
+  return !mInfoExcludeName.empty() && name.size() == mInfoExcludeName.size() &&
+    startsWith(name, mInfoExcludeName, mCaseSensitive);
+}
+
+bool PathFilter::matchesInfoExclude(const std::string &directory, const std::string &name) const {
+  return matchesInfoExcludeName(name) &&
+    comparable(join(withoutTrailingSeparators(toGeneric(directory)), name)) == mInfoExcludeEventPath;
+}
+
 // One that holds info/exclude, the .git or its info, went or came.
 void PathFilter::markInfoExcludeIfBelow(const std::string &directory, const std::string &name) {
-  if (mInfoExcludePath.empty()) {
+  if (mInfoExcludeEventPath.empty()) {
     return;
   }
   const std::string path = comparable(join(withoutTrailingSeparators(toGeneric(directory)), name)) + "/";
-  if (comparable(mInfoExcludePath).compare(0, path.size(), path) == 0) {
+  if (mInfoExcludeEventPath.compare(0, path.size(), path) == 0) {
     mInfoExclude.stale = true;
     invalidateDirectories();
   }
@@ -699,8 +746,7 @@ void PathFilter::entryMoved(const std::string &fromDirectory, const std::string 
   // info/exclude saved by writing another file and renaming it over.
   for (const auto *side : { &fromDirectory, &toDirectory }) {
     const std::string &sideName = side == &fromDirectory ? fromName : toName;
-    if (!mInfoExcludePath.empty() &&
-      comparable(join(withoutTrailingSeparators(toGeneric(*side)), sideName)) == comparable(mInfoExcludePath)) {
+    if (matchesInfoExclude(*side, sideName)) {
       refresh(mInfoExclude, fromGeneric(mInfoExcludePath), false, NULL);
     }
   }
@@ -755,12 +801,20 @@ void PathFilter::dropSeenBelow(const std::string &key) {
   }
 }
 
-// What was seen below the entry at fromKey moves to toKey; the entry itself is judged at both ends of its rename, see
-// judge().
-void PathFilter::moveSeenBelow(const std::string &fromKey, const std::string &toKey) {
-  std::vector<std::pair<std::string, Kind>> seen;
+// The moved entry itself is judged at both ends of its rename, see judge().
+void PathFilter::moveSeenBelow(const std::string &from, const std::string &to) {
+  const std::string fromKey = keyOf(from);
+  const std::string toKey = keyOf(to);
+  std::vector<std::pair<std::string, SeenEntry>> seen;
   for (auto entry = mSeenKinds.lower_bound(fromKey + "/"); entry != mSeenKinds.end() && entry->first < fromKey + "0";) {
-    seen.push_back({ toKey + entry->first.substr(fromKey.size()), entry->second });
+    std::string key = toKey + entry->first.substr(fromKey.size());
+    std::string spelling;
+    if (mGitignore && mGitignoreCaseSensitive && !mCaseSensitive) {
+      const std::string &previous = entry->second.spelling.empty() ? entry->first : entry->second.spelling;
+      spelling = to + previous.substr(from.size());
+      if (spelling == key) spelling.clear();
+    }
+    seen.emplace_back(std::move(key), SeenEntry{entry->second.kind, std::move(spelling)});
     entry = mSeenKinds.erase(entry);
   }
   mSeenKinds.insert(seen.begin(), seen.end());
@@ -781,7 +835,7 @@ void PathFilter::seenMoved(const std::string &fromDirectory, const std::string &
   const bool arrived = toEntry(toDirectory, toName, to);
   if (arrived) dropSeenBelow(keyOf(toBase(to)));
   if (known && arrived) {
-    moveSeenBelow(keyOf(toBase(from)), keyOf(toBase(to)));
+    moveSeenBelow(toBase(from), toBase(to));
   } else if (known) {
     dropSeenBelow(keyOf(toBase(from)));
   }
@@ -826,7 +880,7 @@ void PathFilter::moveBelow(const std::string &from, const std::string &to) {
     entry.second.stale = true;
     mDirectoryRules[entry.first] = std::move(entry.second);
   }
-  moveSeenBelow(fromKey, toKey);
+  moveSeenBelow(from, to);
 }
 
 PathFilter::Kind PathFilter::kindOf(const std::string &directory, const std::string &name) {

@@ -70,6 +70,7 @@ private:
     FSEventStreamEventFlags flags;
     FSEventStreamEventId id;
     uint64_t inode;
+    bool excluded = false;
   };
 
   using Kinds = FSEventsKinds;
@@ -128,6 +129,7 @@ private:
   bool appearedWhileWatching(const Event &event, const struct stat &file) const;
   void classify(const Event &event, Kinds kinds);
   void noteExcluded(const Event &event);
+  void noteExcludedRules(const std::string &path);
   void create(const std::string &path, uint64_t inode, Kinds kinds = {});
   void dispatch(EventType action, std::string path, Kinds kinds = {});
   void modify(std::string path, PathFilter::Kind kind);
@@ -142,8 +144,7 @@ private:
   bool lookUpReported(const std::string &path, uint64_t &inode);
   void noteReported(const std::string &path, uint64_t inode);
   void splitFilePath(std::string &directory, std::string &name, const std::string &path);
-  bool isExcluded(std::string filePath);
-  bool isExcludedDirectory(const std::string &directory);
+  bool isExcluded(const std::string &path);
   bool isOutsideChildren(const char *filePath) const;
   CFStringCompareFlags pathCompareFlags() const;
   std::vector<CFStringRef> createExcludedPaths(const std::vector<std::string> &excludedPaths) const;

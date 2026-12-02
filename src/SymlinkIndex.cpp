@@ -168,6 +168,12 @@ void SymlinkIndex::linkFound(const std::string &directory, const std::string &na
   addLink(directory, name);
 }
 
+void SymlinkIndex::refreshExcludedLink(const std::string &directory, const std::string &name) {
+  std::lock_guard<std::mutex> lock(mMutex);
+  // An excluded entry can become visible without another event at its own path.
+  if (!isExcludedKey(keyOf(directory))) addLink(directory, name);
+}
+
 void SymlinkIndex::eventHappened(Change change, bool renamed, const std::string &fromDirectory,
   const std::string &fromName, const std::string &toDirectory, const std::string &toName,
   std::vector<Derived> &derived) {
@@ -556,5 +562,6 @@ std::vector<SymlinkIndex::Link> SymlinkIndex::takeLinksAtOrBelow(const std::stri
 void SymlinkIndex::emit(Change change, const Link &link, std::vector<Derived> &derived) const {
   std::string directory;
   if (!mReportedDirectory || !mReportedDirectory(link.directory, directory)) directory = link.directory;
+  if (directory != link.directory && isExcludedKey(keyOf(nativeJoin(directory, link.name)))) return;
   derived.push_back({ change, directory, link.name, link.targetDirectory, link.targetName });
 }

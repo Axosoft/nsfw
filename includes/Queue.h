@@ -4,6 +4,7 @@
 #include <string>
 #include <memory>
 #include <deque>
+#include <functional>
 #include <vector>
 #include <mutex>
 #include <atomic>
@@ -118,6 +119,10 @@ public:
   // Follows the symlinks that lead to files in the watched tree, and reports a change of such a file under them too,
   // right after the change itself. Set and reset with the filter.
   void setSymlinks(std::shared_ptr<SymlinkIndex> symlinks);
+  using ExcludesEntry = std::function<bool(const std::string &directory, const std::string &name)>;
+  // The backend owns path comparison. Its matcher stays valid until it stops producing events.
+  void setSymlinkExclusions(ExcludesEntry excludesEntry);
+  void refreshExcludedLink(const std::string &directory, const std::string &name);
 
   EventQueue();
 
@@ -154,6 +159,7 @@ private:
   );
   std::shared_ptr<PathFilter> mFilter;
   std::shared_ptr<SymlinkIndex> mSymlinks;
+  ExcludesEntry mSymlinkExclusions;
   bool mWatcherNotesEntries = false;
   std::mutex mFilterMutex;
   std::deque<std::unique_ptr<Event>> queue;

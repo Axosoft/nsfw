@@ -62,6 +62,7 @@ public:
 
   // name in directory, which a watcher listing the tree found to be a symlink.
   void linkFound(const std::string &directory, const std::string &name);
+  void refreshExcludedLink(const std::string &directory, const std::string &name);
 
   // Follows an event that happened at from (and to, for a rename) and appends what it means for the symlinks leading
   // there, in order. renamed: to is where from went, else to is empty.

@@ -150,12 +150,19 @@ Watcher::Watcher(std::shared_ptr<EventQueue> queue, const std::wstring &path,
     mOverlapped.hEvent = this;
     mWatchedPath = getWatchedPathFromHandle();
     openParent();
+    mQueue->setSymlinkExclusions([this](const std::string &directory, const std::string &name) {
+      std::lock_guard<std::mutex> lock(mExcludedPathsMutex);
+      if (mExcludedPaths.empty()) return false;
+      const auto nativeDirectory = filterpaths::toWide(directory);
+      return matchesExcludedPath(name.empty() ? nativeDirectory : joinPath(nativeDirectory, filterpaths::toWide(name)));
+    });
     start();
   }
 }
 
 Watcher::~Watcher() {
   stop();
+  mQueue->setSymlinkExclusions({});
   countTestBufferBytes(0, mReadBuffer.capacity() + mWriteBuffer.capacity());
   std::lock_guard<std::mutex> lock(mHandleMutex);
   if (mDirectoryHandle != INVALID_HANDLE_VALUE) {
@@ -484,12 +491,11 @@ static bool isSeparator(wchar_t character) {
 }
 
 bool Watcher::isExcluded(const std::wstring &fileName) {
-  std::wstring::size_type found = fileName.rfind('\\');
-  return isExcludedPath(joinPath(mPath, found != std::wstring::npos ? fileName.substr(0, found) : fileName));
+  std::lock_guard<std::mutex> lock(mExcludedPathsMutex);
+  return !mExcludedPaths.empty() && matchesExcludedPath(joinPath(mPath, fileName));
 }
 
-bool Watcher::isExcludedPath(const std::wstring &path) {
-  std::lock_guard<std::mutex> lock(mExcludedPathsMutex);
+bool Watcher::matchesExcludedPath(const std::wstring &path) const {
   for (const std::wstring &excludePath : mExcludedPaths) {
     if (
       excludePath.empty() ||
@@ -639,6 +645,8 @@ static bool holdsWatchedEntries(const EntryInfo &info) {
 
 void Watcher::handleArrival(const std::wstring &fileName) {
   if (isExcluded(fileName)) {
+    noteExcludedRules(fileName, true);
+    refreshExcludedLink(fileName);
     return;
   }
 
@@ -654,7 +662,7 @@ void Watcher::handleArrival(const std::wstring &fileName) {
 }
 
 bool Watcher::isIgnoredDirectory(const std::wstring &fileName) {
-  if (isExcludedPath(joinPath(mPath, fileName))) {
+  if (isExcluded(fileName)) {
     return true;
   }
   return mFilter && mFilter->isDirectoryIgnored(getUTF8Directory(fileName), getUTF8FileName(fileName));
@@ -689,8 +697,13 @@ void Watcher::reportContents(const std::wstring &directory) {
         continue;
       }
       const std::wstring entry = relative + L"\\" + name;
-      mScannedEntries[scannedKey(entry)] = mReads;
       const EntryInfo info = entryInfo(data);
+      if (isExcluded(entry)) {
+        noteExcludedRules(entry, true);
+        if (isLink(info)) refreshExcludedLink(entry);
+        continue;
+      }
+      mScannedEntries[scannedKey(entry)] = mReads;
       mQueue->enqueue(CREATED, getUTF8Directory(entry), getUTF8FileName(entry), "", "", kindOf(info),
         reportedKindOf(info.attributes));
       if (holdsWatchedEntries(info)) {
@@ -747,14 +760,19 @@ void Watcher::forgetOldScans() {
 
 void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind kind) {
   forgetScanned(fileName);
-  if (!isExcluded(fileName)) {
+  if (isExcluded(fileName)) {
+    noteExcludedRules(fileName, true);
+    refreshExcludedLink(fileName);
+  } else {
     mQueue->enqueue(DELETED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", PathFilter::Kind::UNKNOWN,
       kind);
   }
 }
 
 void Watcher::handleModification(const std::wstring &fileName) {
-  if (!isExcluded(fileName)) {
+  if (isExcluded(fileName)) {
+    noteExcludedRules(fileName, false);
+  } else {
     mQueue->enqueue(MODIFIED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "",
       PathFilter::Kind::UNKNOWN, reportedKindOf(GetFileAttributesW(joinPath(mPath, fileName).c_str())));
   }
@@ -766,8 +784,12 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
   const bool oldExcluded = isExcluded(oldFileName);
   const bool newExcluded = isExcluded(newFileName);
   if (oldExcluded) {
+    noteExcludedRules(oldFileName, true);
+    refreshExcludedLink(oldFileName);
     handleArrival(newFileName);
   } else if (newExcluded) {
+    noteExcludedRules(newFileName, true);
+    refreshExcludedLink(newFileName);
     // Moved, not removed: what arrived can still be looked up, as when the filter turns a rename into a removal.
     handleRemoval(oldFileName, reportedKindOf(GetFileAttributesW(joinPath(mPath, newFileName).data())));
   } else {
@@ -788,6 +810,18 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
     if (fromIgnoredDirectory) {
       reportContents(newFileName);
     }
+  }
+}
+
+void Watcher::refreshExcludedLink(const std::wstring &fileName) {
+  mQueue->refreshExcludedLink(getUTF8Directory(fileName), getUTF8FileName(fileName));
+}
+
+void Watcher::noteExcludedRules(const std::wstring &fileName, bool replaced) {
+  if (!mFilter || !mFilter->isActive()) return;
+  const auto separator = fileName.rfind(L'\\');
+  if (!isExcluded(separator == std::wstring::npos ? L"" : fileName.substr(0, separator))) {
+    mFilter->entryChanged(getUTF8Directory(fileName), getUTF8FileName(fileName), replaced);
   }
 }
 

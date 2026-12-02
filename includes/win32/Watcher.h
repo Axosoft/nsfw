@@ -64,7 +64,9 @@ class Watcher
 
     std::string getUTF8Directory(std::wstring path) ;
     bool isExcluded(const std::wstring &fileName);
-    bool isExcludedPath(const std::wstring &path);
+    bool matchesExcludedPath(const std::wstring &path) const;
+    void refreshExcludedLink(const std::wstring &fileName);
+    void noteExcludedRules(const std::wstring &fileName, bool replaced);
 
     std::wstring getWatchedPathFromHandle();
     void checkWatchedPath();

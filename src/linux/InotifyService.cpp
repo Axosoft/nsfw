@@ -250,7 +250,13 @@ void InotifyService::dispatch(EventType action, int wd, std::string name, bool f
   noteEntry(wd, path, name, action == DELETED);
 
   bool reportedByScan = fromInCreate && mTree->isReportedByScan(wd, name);
-  if (!mTree->isRootExcluded() && !reportedByScan) mQueue->enqueue(action, path, name, "", "", filterKind, kind);
+  if (!reportedByScan) {
+    if (!mTree->isExcludedEntry(path, name)) {
+      mQueue->enqueue(action, path, name, "", "", filterKind, kind);
+    } else if (action != MODIFIED && !mTree->isRootExcluded()) {
+      mQueue->refreshExcludedLink(path, name);
+    }
+  }
   // Reported first: the tree change may report creations, see renameDirectory().
   if (action != MODIFIED) {
     mTree->entryChanged(wd, name, action == DELETED, emitCreated());
@@ -264,11 +270,29 @@ void InotifyService::dispatchRename(int fromWd, std::string fromName, int toWd, 
   }
   noteMove(fromWd, fromPath, fromName, toWd, toPath, toName);
 
-  if (!mTree->isRootExcluded()) {
-    mQueue->enqueue(RENAMED, fromPath, fromName, toPath, toName, PathFilter::Kind::UNKNOWN, PathFilter::Kind::FILE);
-  }
+  reportRename(fromPath, fromName, toPath, toName, PathFilter::Kind::UNKNOWN, PathFilter::Kind::FILE);
   mTree->entryChanged(fromWd, fromName, true, emitCreated());
   mTree->entryChanged(toWd, toName, false, emitCreated());
+}
+
+void InotifyService::reportRename(const std::string &fromPath, const std::string &fromName, const std::string &toPath,
+  const std::string &toName, PathFilter::Kind filterKind, PathFilter::Kind kind) {
+  const bool fromExcluded = mTree->isExcludedEntry(fromPath, fromName);
+  const bool toExcluded = mTree->isExcludedEntry(toPath, toName);
+  if (!mTree->isRootExcluded() && kind != PathFilter::Kind::DIRECTORY) {
+    if (fromExcluded) mQueue->refreshExcludedLink(fromPath, fromName);
+    if (toExcluded) mQueue->refreshExcludedLink(toPath, toName);
+  }
+  if (!fromExcluded && !toExcluded) {
+    mQueue->enqueue(RENAMED, fromPath, fromName, toPath, toName, filterKind, kind);
+  } else if (!fromExcluded) {
+    if (filterKind == PathFilter::Kind::UNKNOWN && mFilter->isActive()) {
+      filterKind = PathFilter::kindOf(toPath, toName);
+    }
+    mQueue->enqueue(DELETED, fromPath, fromName, "", "", filterKind, kind);
+  } else if (!toExcluded) {
+    mQueue->enqueue(CREATED, toPath, toName, "", "", filterKind, kind);
+  }
 }
 
 std::string InotifyService::getError() {
@@ -333,10 +357,11 @@ void InotifyService::createDirectory(int wd, std::string name, bool fromInCreate
   mTree->addDirectory(wd, name, emitCreated());
 }
 
-// What the tree uses to report the contents of the directories it adds; nothing while the watched path is excluded.
 EmitCreatedEvent InotifyService::emitCreated() {
   return [this](std::string directory, std::string file, PathFilter::Kind kind) {
-    if (!mTree->isRootExcluded()) mQueue->enqueue(CREATED, directory, file, "", "", PathFilter::Kind::UNKNOWN, kind);
+    if (!mTree->isExcludedEntry(directory, file)) {
+      mQueue->enqueue(CREATED, directory, file, "", "", PathFilter::Kind::UNKNOWN, kind);
+    }
   };
 }
 
@@ -426,14 +451,15 @@ void InotifyService::renameDirectory(int fromWd, std::string fromName, int toWd,
   bool kept = mTree->renameDirectory(fromWd, fromName, toWd, toName, emitCreated(),
     [this, fromWd, &fromName, toWd, &toName](bool renamed) {
       std::string fromPath, toPath;
-      if (mTree->isRootExcluded() || !mTree->getPath(fromPath, fromWd)) {
+      if (!mTree->getPath(fromPath, fromWd)) {
         return;
       }
       if (!renamed) {
-        mQueue->enqueue(DELETED, fromPath, fromName, "", "", PathFilter::Kind::DIRECTORY, PathFilter::Kind::DIRECTORY);
+        if (!mTree->isExcludedEntry(fromPath, fromName)) {
+          mQueue->enqueue(DELETED, fromPath, fromName, "", "", PathFilter::Kind::DIRECTORY, PathFilter::Kind::DIRECTORY);
+        }
       } else if (mTree->getPath(toPath, toWd)) {
-        mQueue->enqueue(RENAMED, fromPath, fromName, toPath, toName, PathFilter::Kind::DIRECTORY,
-          PathFilter::Kind::DIRECTORY);
+        reportRename(fromPath, fromName, toPath, toName, PathFilter::Kind::DIRECTORY, PathFilter::Kind::DIRECTORY);
       }
     });
   if (!kept) {

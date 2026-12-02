@@ -1,6 +1,7 @@
 const { afterEach, beforeEach, describe } = require('node:test');
 const assert = require('assert');
 const cp = require('child_process');
+const { once } = require('events');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
@@ -46,6 +47,12 @@ describe('Node Sentinel File Watcher', function() {
   });
 
   describe('Basic', function() {
+    it('rejects a watched path that does not exist', async function() {
+      await assert.rejects(nsfw(path.join(workDir, 'missing'), () => {
+        assert.fail('Unexpected event for a missing path');
+      }), /Path must be a valid path to a file or a directory/);
+    });
+
     it('returns watchers that are nsfw instances with detachable methods', async function() {
       const directory = path.join(workDir, 'test0', 'folder0');
       for (const watchPath of [directory, path.join(workDir, 'test0', 'testing0.file')]) {
@@ -1755,27 +1762,45 @@ describe('Node Sentinel File Watcher', function() {
         { expected, options: { excludedPatterns: ['/test0'] } });
     });
 
-    it('keeps the kind of a rename the filter turns into a removal or a creation', async function() {
-      await checkKinds({ 'file': FILE, 'dir': DIRECTORY, 'back.file': FILE, 'back.dir': DIRECTORY }, [
-        async inPath => {
-          await fsp.writeFile(path.join(inPath, 'file'), 'created');
-          await fsp.mkdir(path.join(inPath, 'dir'));
-        },
-        async inPath => {
-          await fsp.rename(path.join(inPath, 'file'), path.join(inPath, 'ignored.file'));
-          await fsp.rename(path.join(inPath, 'dir'), path.join(inPath, 'ignored.dir'));
-        },
-        async inPath => {
-          await fsp.rename(path.join(inPath, 'ignored.file'), path.join(inPath, 'back.file'));
-          await fsp.rename(path.join(inPath, 'ignored.dir'), path.join(inPath, 'back.dir'));
-        }
-      ], {
-        expected: [[1, 'file', [DELETED]], [1, 'dir', [DELETED]], [2, 'back.file', [CREATED]],
-          [2, 'back.dir', [CREATED]]],
-        options: { excludedPatterns: ['ignored.*'] },
-        unknownAllowed: event => process.platform === 'win32' && event.action === DELETED
+    for (const option of ['excludedPatterns', 'excludedPaths']) {
+      it(`keeps the kind of a rename ${option} turns into a removal or a creation`, async function() {
+        const inPath = path.join(workDir, 'kinds');
+        const hidden = ['ignored.file', 'ignored.dir'];
+        const options = option === 'excludedPaths' ? { excludedPaths: hidden.map(name => path.join(inPath, name)) } :
+          { excludedPatterns: ['ignored.*'] };
+        const batches = await checkKinds({ 'file': FILE, 'dir': DIRECTORY, 'back.file': FILE, 'back.dir': DIRECTORY }, [
+          async inPath => {
+            await fsp.writeFile(path.join(inPath, 'file'), 'created');
+            await fsp.mkdir(path.join(inPath, 'dir'));
+          },
+          async inPath => {
+            await fsp.rename(path.join(inPath, 'file'), path.join(inPath, 'ignored.file'));
+            await fsp.rename(path.join(inPath, 'dir'), path.join(inPath, 'ignored.dir'));
+          },
+          async inPath => {
+            await fsp.rename(path.join(inPath, 'ignored.file'), path.join(inPath, 'back.file'));
+            await fsp.rename(path.join(inPath, 'ignored.dir'), path.join(inPath, 'back.dir'));
+          }
+        ], {
+          expected: [[1, 'file', [DELETED]], [1, 'dir', [DELETED]], [2, 'back.file', [CREATED]],
+            [2, 'back.dir', [CREATED]]],
+          options,
+          unknownAllowed: event => process.platform === 'win32' && event.action === DELETED
+        });
+        assert.deepStrictEqual(batches.flat().flatMap(event => namesOf(event, inPath))
+          .filter(name => hidden.includes(name)), []);
       });
-    });
+    }
+
+    it('reports a file moved to an excluded path even when a directory-only pattern matches its old name',
+      async function() {
+        const hidden = path.join(workDir, 'kinds', 'hidden');
+        await checkKinds({ build: FILE }, [inPath => fsp.rename(path.join(inPath, 'build'), hidden)], {
+          expected: [[0, 'build', [DELETED]]],
+          options: { excludedPaths: [hidden], excludedPatterns: ['build/'] },
+          setup: inPath => fsp.writeFile(path.join(inPath, 'build'), 'Visible')
+        });
+      });
 
     if (process.platform === 'win32') {
       it('reports a junction to a directory as a directory', async function() {
@@ -3291,6 +3316,18 @@ describe('Node Sentinel File Watcher', function() {
       });
     });
 
+    it('does not report the creation of a file at an excluded path', async function() {
+      const inPath = path.join(workDir, 'test4');
+      const nested = path.join(inPath, 'nested');
+      await fsp.mkdir(nested);
+      const excludedPath = path.join(nested, 'excluded.file');
+
+      await withWatchers(inPath, [excludedPath], async ({ actual, excluded }) => {
+        await exerciseExcludedFile(excludedPath, excluded);
+        await expectReported(actual, nested, 'excluded.file-neighbor');
+      });
+    });
+
     if (process.platform === 'win32') {
       const watchPaths = [
         ['a trailing backslash', inPath => inPath + '\\'],
@@ -3467,12 +3504,58 @@ describe('Node Sentinel File Watcher', function() {
       const inPath = path.join(workDir, 'test4');
       const excludedPath = path.join(inPath, 'created-later');
 
-      await withWatchers(inPath, [excludedPath], async ({ control, barrier, excluded }) => {
-        await control.observe(excludedPath, undefined, () => fsp.mkdir(excludedPath));
-        await barrier();
+      await withWatchers(inPath, [excludedPath], async ({ actual, excluded }) => {
+        await excluded(excludedPath, nsfw.actions.CREATED, () => fsp.mkdir(excludedPath));
         await exerciseExcludedFile(path.join(excludedPath, 'excluded.file'), excluded);
+        await expectReported(actual, inPath, 'created-later-neighbor');
       });
     });
+
+    it('ignores excluded entries discovered while scanning a directory moved in', async function() {
+      const inPath = path.join(workDir, 'test4');
+      const outside = path.join(workDir, 'incoming');
+      await mkdirp(path.join(outside, 'hidden-dir'));
+      await fsp.writeFile(path.join(outside, 'hidden-dir', 'child.file'), 'Excluded');
+      await fsp.writeFile(path.join(outside, 'hidden.file'), 'Excluded');
+      await fsp.writeFile(path.join(outside, 'visible.file'), 'Visible');
+      const moved = path.join(inPath, 'moved');
+      const hidden = [path.join(moved, 'hidden-dir'), path.join(moved, 'hidden.file')];
+      const child = path.join(hidden[0], 'child.file');
+
+      await withWatchers(inPath, hidden, async ({ actual, control, barrier }) => {
+        await actual.observe(path.join(moved, 'visible.file'), nsfw.actions.CREATED,
+          () => control.observe(child, nsfw.actions.CREATED, () => fsp.rename(outside, moved)));
+        await barrier();
+        const hiddenEvents = actual.events.filter(event => [...hidden, child].some(file => matches(event, file)));
+        assert.deepStrictEqual(hiddenEvents, []);
+      });
+    });
+
+    for (const option of ['excludedPaths', 'excludedPatterns']) {
+      it(`keeps ${option} independent for two watchers on the same directory`, async function() {
+        const inPath = path.join(workDir, 'test4');
+        const files = ['first.file', 'second.file'];
+        const recorders = files.map(() => recordEvents());
+        const watchers = await Promise.all(files.map((file, i) => nsfw(inPath, recorders[i].callback, {
+          debounceMS, [option]: [option === 'excludedPaths' ? path.join(inPath, file) : '/' + file]
+        })));
+
+        try {
+          await Promise.all(watchers.map(watcher => watcher.start()));
+          for (const file of files) {
+            await fsp.writeFile(path.join(inPath, file), 'Created');
+          }
+          await Promise.all(recorders.map(recorder => barrier(recorder.events, inPath)));
+          for (const [i, recorder] of recorders.entries()) {
+            assert.ok(recorder.events.some(event =>
+              event.file === files[1 - i] && event.action === nsfw.actions.CREATED));
+            assert.deepStrictEqual(eventsNamed(recorder.events, files[i]), []);
+          }
+        } finally {
+          await Promise.allSettled(watchers.map(watcher => watcher.stop()));
+        }
+      });
+    }
 
     it('does not watch an excluded directory recreated after start()', async function() {
       const inPath = path.join(workDir, 'test4');
@@ -5124,6 +5207,34 @@ describe('Node Sentinel File Watcher', function() {
         }, inPath, { respectGitignore: true });
       });
 
+      for (const replace of [false, true]) {
+        it(`reloads an exactly excluded .gitignore on ${replace ? 'rename' : 'modification'}`, async function() {
+          await makeRepository('');
+          const gitignore = path.join(inPath, '.gitignore');
+          await withWatchers(inPath, [gitignore], async ({ actual, barrier, excluded }) => {
+            await expectReported(actual, inPath, 'before.file');
+            const rules = 'muted*.file\n';
+            if (replace) {
+              const next = path.join(inPath, 'next.ignore');
+              await fsp.writeFile(next, rules);
+              await barrier();
+              await fsp.rename(next, gitignore);
+            } else {
+              await appendFile(gitignore, rules);
+            }
+            await barrier();
+            await excluded(path.join(inPath, 'muted.file'), undefined,
+              () => fsp.writeFile(path.join(inPath, 'muted.file'), 'Ignored'));
+            assert.deepStrictEqual(eventsNamed(actual.events, '.gitignore'), []);
+
+            await remove(gitignore);
+            await barrier();
+            await expectReported(actual, inPath, 'muted-after.file');
+            assert.deepStrictEqual(eventsNamed(actual.events, '.gitignore'), []);
+          }, inPath, { respectGitignore: true });
+        });
+      }
+
       it('never lets the ignore files exclude the .git directory or what it holds', async function() {
         await makeRepository('.*\n!.gitignore\nlogs/\n*.lock\n');
         const head = path.join(inPath, '.git', 'HEAD');
@@ -5797,6 +5908,43 @@ describe('Node Sentinel File Watcher', function() {
             assert.fail();
           }
         });
+      });
+
+      it('reports the same creation in a worker and on the main thread', async function() {
+        const file = 'created.file';
+        const events = [];
+        const watch = await nsfw(workDir, batch => events.push(...batch));
+        const worker = new Worker(`
+          const { parentPort, workerData } = require('worker_threads');
+          const nsfw = require(workerData.modulePath);
+          const { waitForEvent } = require(workerData.commonPath);
+          (async () => {
+            const events = [];
+            const watch = await nsfw(workerData.directory, batch => events.push(...batch));
+            await watch.start();
+            try {
+              parentPort.postMessage('ready');
+              await waitForEvent(events, event => event.action === nsfw.actions.CREATED &&
+                event.directory === workerData.directory && event.file === workerData.file, workerData.file);
+            } finally {
+              await watch.stop();
+            }
+          })();
+        `, { eval: true, workerData: {
+          modulePath: require.resolve('../dist'), commonPath: require.resolve('./common'), directory: workDir, file
+        } });
+        try {
+          const ready = once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+          const exited = once(worker, 'exit').then(([code]) => assert.strictEqual(code, 0));
+          const observed = Promise.all([watch.start(), ready]).then(async () => {
+            await fsp.writeFile(path.join(workDir, file), 'Created');
+            await waitForEvent(events, event => event.action === nsfw.actions.CREATED &&
+              event.directory === workDir && event.file === file, file);
+          });
+          await Promise.all([observed, exited]);
+        } finally {
+          await Promise.allSettled([watch.stop(), worker.terminate()]);
+        }
       });
     });
   }

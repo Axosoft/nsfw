@@ -35,6 +35,8 @@ private:
   void dispatch(EventType action, int wd, std::string name, bool fromInCreate, PathFilter::Kind filterKind,
     PathFilter::Kind kind);
   void dispatchRename(int fromWd, std::string fromName, int toWd, std::string toName);
+  void reportRename(const std::string &fromPath, const std::string &fromName, const std::string &toPath,
+    const std::string &toName, PathFilter::Kind filterKind, PathFilter::Kind kind);
   EmitCreatedEvent emitCreated();
   void watchIgnored(int wd);
   bool isQuarantined(int wd, uint32_t mask);

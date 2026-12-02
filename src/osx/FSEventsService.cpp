@@ -48,6 +48,9 @@ FSEventsService::FSEventsService(std::shared_ptr<EventQueue> queue, std::string 
   }
 
   mBarrierDirectory = createFSEventsBarrierDirectory();
+  mQueue->setSymlinkExclusions([this](const std::string &directory, const std::string &name) {
+    return isExcluded(name.empty() ? directory : (directory == "/" ? directory : directory + "/") + name);
+  });
   mRunLoop = new RunLoop(this, path, mBarrierDirectory);
 
   if (!mRunLoop->isLooping()) {
@@ -63,6 +66,7 @@ FSEventsService::~FSEventsService() {
     mStopping = true;
     delete mRunLoop;
   }
+  mQueue->setSymlinkExclusions({});
   if (!mBarrierDirectory.empty()) {
     rmdir(mBarrierDirectory.c_str());
   }
@@ -178,7 +182,11 @@ void FSEventsServiceCallback(
     }
     if (eventsService->isExcluded(event.path)) {
       eventsService->noteExcluded(event);
-      continue;
+      if (!eventsService->mFilter || !eventsService->mFilter->isActive()) {
+        continue;
+      }
+      // Rules from hidden entries have to take effect at their place among the visible events.
+      event.excluded = true;
     }
     events.push_back(std::move(event));
   }
@@ -278,7 +286,7 @@ void FSEventsService::handle(std::vector<Event> events) {
   std::vector<RenameSide> sides(events.size());
   bool anyRenamed = false;
   for (size_t i = 0; i < events.size(); ++i) {
-    if ((events[i].flags & kFSEventStreamEventFlagItemRenamed) == 0) {
+    if (events[i].excluded || (events[i].flags & kFSEventStreamEventFlagItemRenamed) == 0) {
       continue;
     }
     anyRenamed = true;
@@ -309,6 +317,7 @@ void FSEventsService::handle(std::vector<Event> events) {
   // that follows them: their flags pile up anyway.
   std::unordered_map<std::string, size_t> first;
   for (size_t i = 0; i < events.size(); ++i) {
+    if (events[i].excluded) continue;
     if (sides[i].renamed) {
       auto earlier = first.find(events[i].path);
       if (earlier != first.end()) {
@@ -374,6 +383,10 @@ void FSEventsService::handle(std::vector<Event> events) {
 
   for (size_t i = 0; i < events.size(); ++i) {
     const Event &event = events[i];
+    if (event.excluded) {
+      noteExcludedRules(event.path);
+      continue;
+    }
     const RenameSide &side = sides[i];
     if (side.creationObserved && !side.repeated && !splitRenames[i] && !mRootChanged) {
       rememberMissing(event.path, event.inode, true);
@@ -644,14 +657,13 @@ void FSEventsService::depart(const Event &event, const RenameSide &side) {
   std::string destination;
   // fsgetpath() only looks on the watched path's volume.
   const bool onVolume = side.device == mDevice;
-  if (
-    event.inode != 0 && onVolume && (event.flags & kFSEventStreamEventFlagItemIsHardlink) == 0 &&
-    locate(event.inode, destination) && destination != event.path &&
-    !isExcluded(destination)
-  ) {
+  const bool located = event.inode != 0 && onVolume && (event.flags & kFSEventStreamEventFlagItemIsHardlink) == 0 &&
+    locate(event.inode, destination) && destination != event.path;
+  if (located && !isExcluded(destination)) {
     rename(event.path, destination, event.inode,
       { PathFilter::Kind::UNKNOWN, reportedKindAt(event.flags, destination) });
   } else {
+    if (located) noteExcludedRules(destination);
     remove(event.path, kindsOf(event.flags), event.inode);
   }
   if (side.exists && !side.replaced) {
@@ -706,52 +718,43 @@ std::string FSEventsService::storedName(const std::string &path) {
   return std::string(stored, strnlen(stored, reference.attr_length));
 }
 
-bool FSEventsService::isExcluded(std::string filePath) {
-  std::string directory, name;
-  splitFilePath(directory, name, filePath);
-  return isExcludedDirectory(directory);
-}
+bool FSEventsService::isExcluded(const std::string &path) {
+  std::lock_guard<std::mutex> lock(mExcludedPathsLock);
+  if (mRootExcluded || mExcludedPaths.empty()) {
+    return mRootExcluded;
+  }
 
-// Whether what directory holds is excluded.
-bool FSEventsService::isExcludedDirectory(const std::string &directory) {
-  CFStringRef fileDirectory = CFStringCreateWithCString(
+  CFStringRef filePath = CFStringCreateWithCString(
     NULL,
-    directory.c_str(),
+    path.c_str(),
     kCFStringEncodingUTF8
   );
-  if (fileDirectory == NULL) {
+  if (filePath == NULL) {
     return false;
   }
-  CFIndex lenDirectory = CFStringGetLength(fileDirectory);
+  CFIndex pathLength = CFStringGetLength(filePath);
   const CFStringCompareFlags flags = pathCompareFlags();
   bool excluded = false;
-  {
-    std::lock_guard<std::mutex> lock(mExcludedPathsLock);
-    if (mRootExcluded) {
-      CFRelease(fileDirectory);
-      return true;
+  for (CFStringRef excludedPath : mExcludedPaths) {
+    CFIndex lenExclude = CFStringGetLength(excludedPath);
+    if (
+      lenExclude == 0 ||
+      pathLength < lenExclude ||
+      CFStringCompareWithOptions(filePath, excludedPath, CFRangeMake(0, lenExclude), flags) != kCFCompareEqualTo
+    ) {
+      continue;
     }
-    for (CFStringRef excludedPath : mExcludedPaths) {
-      CFIndex lenExclude = CFStringGetLength(excludedPath);
-      if (
-        lenExclude == 0 ||
-        lenDirectory < lenExclude ||
-        CFStringCompareWithOptions(fileDirectory, excludedPath, CFRangeMake(0, lenExclude), flags) != kCFCompareEqualTo
-      ) {
-        continue;
-      }
-      // Only whole path components match: excluding /a/foo must not exclude /a/foobar.
-      if (
-        lenDirectory == lenExclude ||
-        CFStringGetCharacterAtIndex(excludedPath, lenExclude - 1) == '/' ||
-        CFStringGetCharacterAtIndex(fileDirectory, lenExclude) == '/'
-      ) {
-        excluded = true;
-        break;
-      }
+    // Only whole path components match: excluding /a/foo must not exclude /a/foobar.
+    if (
+      pathLength == lenExclude ||
+      CFStringGetCharacterAtIndex(excludedPath, lenExclude - 1) == '/' ||
+      CFStringGetCharacterAtIndex(filePath, lenExclude) == '/'
+    ) {
+      excluded = true;
+      break;
     }
   }
-  CFRelease(fileDirectory);
+  CFRelease(filePath);
   return excluded;
 }
 
@@ -872,6 +875,11 @@ void FSEventsService::classify(const Event &event, Kinds kinds) {
 // Notes an entry that appeared or left while excluded as if reported: once included again, what it already holds is
 // not reported, so a change to it is a modification.
 void FSEventsService::noteExcluded(const Event &event) {
+  if ((event.flags & kFSEventStreamEventFlagItemIsSymlink) != 0) {
+    std::string directory, name;
+    splitFilePath(directory, name, event.path);
+    mQueue->refreshExcludedLink(directory, name);
+  }
   const FSEventStreamEventFlags appearedOrLeft = kCreatedFlags |
     kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed;
   if ((event.flags & appearedOrLeft) == 0) {
@@ -883,6 +891,13 @@ void FSEventsService::noteExcluded(const Event &event) {
   } else if ((event.flags & kFSEventStreamEventFlagItemRenamed) != 0 || appearedWhileWatching(event, file)) {
     noteReported(event.path, file.st_ino);
   }
+}
+
+void FSEventsService::noteExcludedRules(const std::string &path) {
+  if (!mFilter || !mFilter->isActive()) return;
+  std::string directory, name;
+  splitFilePath(directory, name, path);
+  if (!isExcluded(directory)) mFilter->entryChanged(directory, name, true);
 }
 
 void FSEventsService::create(const std::string &path, uint64_t inode, Kinds kinds) {
@@ -946,11 +961,11 @@ bool FSEventsService::reportsBelow(std::string directory) {
   // The stream only tells of the watched path, what it holds and its ancestors: a path neither below nor above it is
   // spelled otherwise, as in another normalization, and may be any of them.
   if (directory.empty() || within(mPath, directory) || !within(directory, mPath)) {
-    return !isExcludedDirectory(mPath);
+    return !isExcluded(mPath);
   }
   // A non-recursive watcher reports the entries of the watched directory, never what one of them holds. A request to
   // scan one of them again may still stand for changes of the entry itself, which file events are spelled as.
-  if (isOutsideChildren(directory.c_str()) || isExcludedDirectory(directory)) {
+  if (isOutsideChildren(directory.c_str()) || isExcluded(directory)) {
     return false;
   }
   std::string parent, name;

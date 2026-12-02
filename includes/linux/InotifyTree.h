@@ -56,6 +56,7 @@ public:
   bool isRootAlive();
   bool nodeExists(int wd);
   bool isRootExcluded() const;
+  bool isExcludedEntry(const std::string &directory, const std::string &name) const;
   void removeDirectory(int wd, EmitCreatedEvent emitCreatedEvent);
   void forgetIncompleteScans();
   bool isReportedByScan(int wd, const std::string &name) const;

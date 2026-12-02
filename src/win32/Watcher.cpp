@@ -434,7 +434,7 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
     // What this read lost may be the new name of the pending rename, or the old name of another one whose new name
     // starts the next read: the pending old name can't be paired anymore. It may also be the removal of an entry a
     // scan found, whose creation that follows would be taken for the one the scan already reported.
-    flushPendingRename();
+    flushPendingRename(false);
     releaseRemoval();
     mScannedEntries.clear();
     if (errorCode == ERROR_OPERATION_ABORTED) {
@@ -472,6 +472,7 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
   if (hasError()) {
     // The run ends: an old name left waiting is not reported once its error is.
     mPendingOldName.clear();
+    mPendingParentModifications = 0;
     mRenameDeadline = NO_DEADLINE;
     return;
   }
@@ -527,12 +528,18 @@ void Watcher::handleEvents() {
     PFILE_NOTIFY_INFORMATION info = (PFILE_NOTIFY_INFORMATION)base;
     std::wstring fileName = getWStringFileName(info->FileName, info->FileNameLength);
 
-    if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && !mPendingOldName.empty()) {
+    const auto pendingSeparator = mPendingOldName.rfind(L'\\');
+    if (info->Action == FILE_ACTION_MODIFIED && pendingSeparator == fileName.size() &&
+        mPendingOldName.compare(0, pendingSeparator, fileName) == 0) {
+      // ReFS can report a parent modification between the old names of two consecutive case-only renames.
+      ++mPendingParentModifications;
+    } else if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && !mPendingOldName.empty() &&
+               mPendingParentModifications == 0) {
       handleRename(mPendingOldName, fileName);
       mPendingOldName.clear();
       mRenameDeadline = NO_DEADLINE;
     } else {
-      flushPendingRename();
+      flushPendingRename(true, info->Action == FILE_ACTION_RENAMED_OLD_NAME ? &fileName : nullptr);
       switch (info->Action) {
       case FILE_ACTION_RENAMED_OLD_NAME:
         // Its new name follows, in this read or, when the old one ended it, at the start of the next one.
@@ -552,10 +559,7 @@ void Watcher::handleEvents() {
         break;
       case FILE_ACTION_MODIFIED:
       default:
-        if (!isExcluded(fileName)) {
-          mQueue->enqueue(MODIFIED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "",
-            PathFilter::Kind::UNKNOWN, reportedKindOf(GetFileAttributesW(joinPath(mPath, fileName).data())));
-        }
+        handleModification(fileName);
       };
     }
 
@@ -565,7 +569,9 @@ void Watcher::handleEvents() {
     base += info->NextEntryOffset;
   }
   const ULONGLONG now = GetTickCount64();
-  if (!mPendingOldName.empty()) mRenameDeadline = now + SPLIT_READ_WAIT_MS;
+  if (!mPendingOldName.empty() && mRenameDeadline == NO_DEADLINE) {
+    mRenameDeadline = now + SPLIT_READ_WAIT_MS;
+  }
   if (!mRecursive) {
     // Sibling notifications can keep reads coming without adding any events for the watched file.
     if (!mQueue->releaseEvents(now < mRemovalDeadline)) {
@@ -747,6 +753,13 @@ void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind kind)
   }
 }
 
+void Watcher::handleModification(const std::wstring &fileName) {
+  if (!isExcluded(fileName)) {
+    mQueue->enqueue(MODIFIED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "",
+      PathFilter::Kind::UNKNOWN, reportedKindOf(GetFileAttributesW(joinPath(mPath, fileName).c_str())));
+  }
+}
+
 void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &newFileName) {
   forgetScanned(oldFileName);
   forgetScanned(newFileName);
@@ -778,11 +791,54 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
   }
 }
 
-void Watcher::flushPendingRename() {
-  if (!mPendingOldName.empty()) {
-    handleRemoval(mPendingOldName);
-    mPendingOldName.clear();
-    mRenameDeadline = NO_DEADLINE;
+static std::size_t basenameOffset(const std::wstring &relative) {
+  const auto separator = relative.rfind(L'\\');
+  return separator == std::wstring::npos ? 0 : separator + 1;
+}
+
+static bool isCaseChange(const std::wstring &oldName, const std::wstring &newName) {
+  const auto basename = basenameOffset(oldName);
+  return oldName != newName && oldName.compare(0, basename, newName, 0, basename) == 0 &&
+    CompareStringOrdinal(oldName.c_str() + basename, -1, newName.c_str() + basename, -1, TRUE) == CSTR_EQUAL;
+}
+
+void Watcher::flushPendingRename(bool recoverCaseChange, const std::wstring *nextOldName) {
+  if (mPendingOldName.empty()) {
+    return;
+  }
+
+  const std::wstring oldName = std::move(mPendingOldName);
+  mPendingOldName.clear();
+  mRenameDeadline = NO_DEADLINE;
+
+  std::wstring newName;
+  if (recoverCaseChange) {
+    // The disk can already show a later spelling, including the original one after a round trip.
+    if (nextOldName && isCaseChange(oldName, *nextOldName)) {
+      newName = *nextOldName;
+    } else {
+      WIN32_FIND_DATAW data;
+      HANDLE find = FindFirstFileW(joinPath(mPath, oldName).c_str(), &data);
+      if (find != INVALID_HANDLE_VALUE) {
+        FindClose(find);
+        std::wstring candidate = oldName.substr(0, basenameOffset(oldName)) + data.cFileName;
+        if (isCaseChange(oldName, candidate)) {
+          newName = std::move(candidate);
+        }
+      }
+    }
+  }
+  if (newName.empty()) {
+    handleRemoval(oldName);
+  } else {
+    handleRename(oldName, newName);
+  }
+
+  if (mPendingParentModifications != 0) {
+    const auto parent = oldName.substr(0, oldName.rfind(L'\\'));
+    do {
+      handleModification(parent);
+    } while (--mPendingParentModifications != 0);
   }
 }
 

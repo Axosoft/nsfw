@@ -43,10 +43,11 @@ class Watcher
     void handleEvents();
     bool sampleHandled(uint64_t &reads, bool &pendingRename);
     void handleArrival(const std::wstring &fileName);
+    void handleModification(const std::wstring &fileName);
     // kind: what the entry was, when known, see Event::kind.
     void handleRemoval(const std::wstring &fileName, PathFilter::Kind kind = PathFilter::Kind::UNKNOWN);
     void handleRename(const std::wstring &oldFileName, const std::wstring &newFileName);
-    void flushPendingRename();
+    void flushPendingRename(bool recoverCaseChange = true, const std::wstring *nextOldName = nullptr);
     bool isIgnoredDirectory(const std::wstring &fileName);
     void reportContents(const std::wstring &directory);
     bool consumeScanned(const std::wstring &fileName);
@@ -110,6 +111,7 @@ class Watcher
     unsigned mAbortedReads = 0;
     // The old name of a rename whose new name hasn't been read yet, empty if none. Only used on the watcher thread.
     std::wstring mPendingOldName;
+    std::size_t mPendingParentModifications = 0;
     static constexpr ULONGLONG NO_DEADLINE = static_cast<ULONGLONG>(-1);
     ULONGLONG mRenameDeadline = NO_DEADLINE;
     ULONGLONG mRemovalDeadline = NO_DEADLINE;

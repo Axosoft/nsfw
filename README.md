@@ -293,9 +293,10 @@ A symlink below the watched path that leads to a file below it too is reported a
 is reported under the file's path and then again under the symlink's path, as a separate event with the same action.
 Writing through the symlink changes the file, so it is reported under both paths as well.
 
-- `MODIFIED` when the file is modified, or replaced by another file renamed over it, as editors save (Windows
-  reports that as the file removed and then created, and so is the symlink), or when a symlink in the middle of a
-  chain is replaced at once by one leading to another file (removing it and creating it again is reported as both).
+- `MODIFIED` when the file is modified, or replaced by another file renamed over it, as editors save, or when a
+  symlink in the middle of a chain is replaced at once by one leading to another file. On Windows, the filesystem
+  can report the old target as removed and the replacement as a rename. In that case the symlink is reported as
+  `DELETED` then `CREATED`. Removing and creating a symlink is also reported as both.
 - `DELETED` when the file is removed or renamed away: the symlink now dangles.
 - `CREATED` when the file appears again, created or renamed to the path the symlink leads to.
 

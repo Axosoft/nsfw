@@ -209,12 +209,82 @@ describe('inotify moves (slow)', { skip: process.platform !== 'linux' }, functio
   }
 
   // Node has no renameat2(): mv --exchange (coreutils 9.5), or Python's ctypes.
-  const exchange = (from, to) => [
-    ['mv', ['--exchange', '--no-target-directory', from, to]],
-    ['python3', ['-c', 'import ctypes, sys; AT_FDCWD, RENAME_EXCHANGE = -100, 2; ' +
-      'libc = ctypes.CDLL(None, use_errno=True); sys.exit(libc.renameat2(' +
-      'AT_FDCWD, sys.argv[1].encode(), AT_FDCWD, sys.argv[2].encode(), RENAME_EXCHANGE) != 0)', from, to]]
-  ].some(([command, args]) => cp.spawnSync(command, args).status === 0);
+  const exchange = (from, to) => {
+    if (cp.spawnSync('mv', ['--exchange', '--no-target-directory', from, to]).status === 0) return true;
+    const script = [
+      'import ctypes, errno, os, sys',
+      'libc = ctypes.CDLL(None, use_errno=True)',
+      'if not hasattr(libc, "renameat2"): sys.exit(77)',
+      'if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2) != 0:',
+      '    error = ctypes.get_errno()',
+      '    if error in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP): sys.exit(77)',
+      '    raise OSError(error, os.strerror(error))'
+    ].join('\n');
+    const result = cp.spawnSync('python3', ['-c', script, from, to], { encoding: 'utf8' });
+    if (result.error?.code === 'ENOENT') return false;
+    if (result.error) throw result.error;
+    if (result.status === 77) return false;
+    assert.strictEqual(result.status, 0, result.stderr);
+    return true;
+  };
+
+  for (const insideFirst of [true, false]) {
+    for (const respectGitignore of [false, true]) {
+      it(`reports edits after an external exchange (inside first: ${insideFirst}, Git ignore: ${respectGitignore})`,
+        async function(t) {
+          const inside = path.join(watchedPath, 'slot');
+          const outside = path.join(outsidePath, 'incoming');
+          await Promise.all([mkdirp(inside), mkdirp(outside)]);
+          if (!exchange(inside, outside)) return t.skip('directory exchange unavailable');
+          for (const [directory, file] of [[inside, 'outgoing.file'], [outside, 'incoming.file']]) {
+            await mkdirp(path.join(directory, 'nested'));
+            await fsp.writeFile(path.join(directory, 'nested', file), 'Before');
+          }
+          if (respectGitignore) {
+            await fsp.mkdir(path.join(watchedPath, '.git'));
+            await fsp.writeFile(path.join(inside, '.gitignore'), 'nested/\n');
+            await fsp.writeFile(path.join(outside, '.gitignore'), 'ignored.file\n');
+          }
+
+          await watchWhile(async events => {
+            assert.ok(insideFirst ? exchange(inside, outside) : exchange(outside, inside));
+            await barrier(events);
+            for (let edit = 0; edit < 2; ++edit) {
+              events.length = 0;
+              const nested = path.join(inside, 'nested');
+              await fsp.appendFile(path.join(nested, 'incoming.file'), 'Inside');
+              await fsp.appendFile(path.join(outside, 'nested', 'outgoing.file'), 'Outside');
+              await fsp.appendFile(path.join(nested, 'ignored.file'), 'Filtered');
+              await barrier(events);
+              assert.ok(events.some(event => event.action === nsfw.actions.MODIFIED &&
+                event.directory === nested && event.file === 'incoming.file'), JSON.stringify(events));
+              assert.ok(!events.some(event => event.file === 'outgoing.file'));
+              assert.strictEqual(events.some(event => event.file === 'ignored.file'), !respectGitignore);
+            }
+          }, [], { respectGitignore });
+        });
+    }
+  }
+
+  it('quarantines outside events on a later round trip of a replacement directory', async function() {
+    const slot = path.join(watchedPath, 'slot');
+    const outside = path.join(outsidePath, 'incoming');
+    await Promise.all([mkdirp(slot), mkdirp(outside)]);
+    await watchWhile(async events => {
+      await fsp.rename(outside, slot);
+      await barrier(events);
+      await whileHeld(async () => {
+        await fsp.rename(slot, outside);
+        const temporary = path.join(outside, 'outside.file');
+        await fsp.writeFile(temporary, 'Outside');
+        await fsp.unlink(temporary);
+        await fsp.rename(outside, slot);
+      });
+      await barrier(events);
+      await expectWatched(events, ['slot']);
+      assert.ok(!events.some(event => event.file === 'outside.file'));
+    });
+  });
 
   // Where it's reported isn't checked: what the tree reports after an exchange is known to be misattributed.
   it('keeps reporting a directory held at a symlink below one exchanged with another', async function(t) {

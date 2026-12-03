@@ -280,9 +280,19 @@ void InotifyTree::removeDirectory(int wd, EmitCreatedEvent emitCreatedEvent) {
 // The directory `name` left the directory with watch descriptor wd for a place its watches can't follow: outside the
 // watched path, or into an excluded directory. Its nodes would keep reporting its events under the old path, and keep
 // its inode claimed, so a directory moved back in later would not be watched.
-void InotifyTree::removeMovedDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent) {
+void InotifyTree::removeMovedDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent,
+  uint64_t movePosition) {
   InotifyNode *moved = findMovedNode(wd, name);
   if (moved != NULL) {
+    // The departure may predate the watch installed here by the other half of an exchange. Otherwise the inode
+    // could have gone out and come back with events queued outside: reclaim it behind the usual quarantine.
+    if (!moved->isThroughSymlink() && moved->leadsToItself()) {
+      auto replacement = mReplacementQueuedThrough.find(moved);
+      if (replacement != mReplacementQueuedThrough.end() && movePosition != 0 && movePosition <= replacement->second) {
+        return;
+      }
+      mRetries.push_back({ wd, name, moved->getDevice(), moved->getInodeNumber(), false, false });
+    }
     discard(moved, emitCreatedEvent);
   }
 }
@@ -965,10 +975,9 @@ void InotifyTree::startRead(size_t bytesRead) {
   mBytesTaken = mBytesHandled + bytesRead;
 }
 
-// For what a scan that just listed its directory reports: the mBytesHandled once the events queued by then are, 0 if
-// none are left to handle or it can't be told. A scan on another thread between a read and its handling misses that
-// read, which ends its reports early: a creation is reported twice then, never lost.
-uint64_t InotifyTree::scanReportsUntil() {
+// Position just after the current read and everything still queued, or zero when unknown or already handled.
+// A filter scan between a read and its handling can miss that read, shortening the prefix.
+uint64_t InotifyTree::queuedThrough() {
   int queued = getQueuedBytes();
   uint64_t until = mBytesTaken + queued;
   return queued == INT_MAX || until <= mBytesHandled ? 0 : until;
@@ -2987,7 +2996,7 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   uint64_t reportedUntil = 0;
   if (emitCreatedEvent && reportEntry && listing.countOrError > 2 && mWatchDescriptorInitialized &&
     !mTree->isRootExcluded() && leadsToItself(fullPath)) {
-    reportedUntil = mTree->scanReportsUntil();
+    reportedUntil = mTree->queuedThrough();
   }
 
   for (int i = 0; i < listing.countOrError; ++i) {
@@ -3039,6 +3048,7 @@ InotifyTree::InotifyNode::~InotifyNode() {
   mTree->mRejectedLinks.erase(this);
   mTree->mLinkNodes.erase(this);
   mTree->mAdoptions.erase(this);
+  mTree->mReplacementQueuedThrough.erase(this);
 
   if (mWatchDescriptorInitialized) {
     mTree->removeNodeReferenceByWD(mWatchDescriptor, this);
@@ -3146,7 +3156,11 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
 
   // A directory renamed over an empty one replaces it. The replaced one's node would be left behind with its inode
   // indexed, and its IN_DELETE_SELF would remove the new child by name.
-  removeChild(name);
+  uint64_t replacedAfterBytes = 0;
+  if (removeChild(name)) {
+    mTree->mFilter->forget(fullPath, name);
+    replacedAfterBytes = mTree->queuedThrough();
+  }
 
   InotifyNode *child = new InotifyNode(
     mTree,
@@ -3160,6 +3174,7 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
   );
 
   if (child->isAlive()) {
+    if (replacedAfterBytes != 0) mTree->mReplacementQueuedThrough.emplace(child, replacedAfterBytes);
     reserved = child;
     adopt(child);
     if (PHYSICAL_DIRECTORY_EXCLUSIONS && throughSymlink) {
@@ -3422,12 +3437,14 @@ bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
   return mAlive;
 }
 
-void InotifyTree::InotifyNode::removeChild(std::string name) {
+bool InotifyTree::InotifyNode::removeChild(std::string name) {
   auto child = mChildren.find(name);
   if (child != mChildren.end()) {
     delete *child;
     mChildren.erase(child);
+    return true;
   }
+  return false;
 }
 
 // Takes child as the one with its name, in place of any other.

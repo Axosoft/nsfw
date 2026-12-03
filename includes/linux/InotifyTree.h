@@ -62,12 +62,13 @@ public:
   void forgetIncompleteScans();
   bool isReportedByScan(int wd, const std::string &name) const;
   void startRead(size_t bytesRead);
+  uint64_t readPosition(size_t offset) const { return mBytesHandled + offset; }
   // What the descriptor holds, in bytes; INT_MAX when that can't be told.
   int getQueuedBytes();
   bool removeDroppedWatch(int wd);
   void removeDroppedWatches(int eventsRead);
   void retryWatches(EmitCreatedEvent emitCreatedEvent);
-  void removeMovedDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent);
+  void removeMovedDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent, uint64_t movePosition = 0);
   bool renameDirectory(int fromWd, std::string fromName, int toWd, std::string toName,
     EmitCreatedEvent emitCreatedEvent, const ReportMove &reportMove);
   void setError(const WatchError &error);
@@ -150,7 +151,7 @@ private:
     // At a symlink that no longer leads to its directory.
     bool isAtStaleLink();
     InotifyNode *pullChild(std::string name);
-    void removeChild(std::string name);
+    bool removeChild(std::string name);
     void takeChildAsName(InotifyNode *child, std::string name);
     bool scan(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent, bool rescan = false,
       bool reportEntries = false);
@@ -410,8 +411,10 @@ private:
     uint64_t afterBytes;
   };
   std::deque<ChangedEntry> mChangedEntries;
+  // Only for nodes installed on a name collision: the last byte queued before registration.
+  std::unordered_map<InotifyNode *, uint64_t> mReplacementQueuedThrough;
   uint64_t mBytesHandled = 0;
-  // mBytesHandled once the read being handled is: what FIONREAD counts from, see scanReportsUntil().
+  // mBytesHandled once the read being handled is: what FIONREAD counts from, see queuedThrough().
   uint64_t mBytesTaken = 0;
   uint64_t mLastRemoval = 0;
   uint64_t mReadRemoval = 0;
@@ -463,13 +466,13 @@ private:
   static constexpr std::chrono::seconds STALE_SCAN_MARK_LIFETIME = std::chrono::seconds(1);
   // The entries a scan reported as created in the directory with this watch descriptor, which already watched it: one
   // created after the watch was added and before the scan listed it has its IN_CREATE queued, see isReportedByScan().
-  // untilBytes: the mBytesHandled once every event queued when they were listed is handled, see scanReportsUntil().
+  // untilBytes: the mBytesHandled once every event queued when they were listed is handled, see queuedThrough().
   struct ScanReports {
     std::unordered_set<std::string> names;
     uint64_t untilBytes = 0;
   };
   std::unordered_map<int, ScanReports> mScanReports;
-  uint64_t scanReportsUntil();
+  uint64_t queuedThrough();
   void forgetScanReport(int wd, const std::string &name);
   void expireScanReports();
   // Where a scan saw the directory of a node that is elsewhere in the tree, by the node's watch descriptor, see

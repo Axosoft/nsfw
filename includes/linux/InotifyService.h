@@ -54,7 +54,7 @@ private:
   void retryWatches();
   void revalidateRejected();
   void revalidateLinks(bool unknownMoveDestination = false);
-  void removeMovedDirectory(int wd, std::string name);
+  void removeMovedDirectory(int wd, std::string name, uint64_t movePosition = 0);
   void rename(int fromWd, std::string fromName, int toWd, std::string toName);
   void renameDirectory(int fromWd, std::string fromName, int toWd, std::string toName);
   void setError(const WatchError &error);

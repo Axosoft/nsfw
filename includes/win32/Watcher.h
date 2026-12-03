@@ -42,13 +42,16 @@ class Watcher
     void setError(const std::string &message, WatchErrorReason reason = WatchErrorReason::BACKEND_ERROR);
     WatchErrorReason readFailureReason(DWORD error);
     void eventCallback(DWORD errorCode, DWORD numBytes);
-    void handleEvents();
+    void handleEvents(bool extended);
     bool sampleHandled(uint64_t &reads, bool &pendingRename);
-    void handleArrival(const std::wstring &fileName);
-    void handleModification(const std::wstring &fileName);
+    void handleArrival(const std::wstring &fileName, PathFilter::EntryKindHint entryKind = {},
+      LONGLONG untaggedDirectoryId = 0);
+    bool isDirectorySymlinkById(LONGLONG fileId);
+    void handleModification(const std::wstring &fileName, PathFilter::EntryKindHint entryKind = {});
     void handleRemoval(const std::wstring &fileName, PathFilter::Kind filterKind = PathFilter::Kind::UNKNOWN,
-      PathFilter::Kind kind = PathFilter::Kind::UNKNOWN);
-    void handleRename(const std::wstring &oldFileName, const std::wstring &newFileName);
+      PathFilter::Kind kind = PathFilter::Kind::UNKNOWN, PathFilter::EntryKindHint entryKind = {});
+    void handleRename(const std::wstring &oldFileName, const std::wstring &newFileName,
+      PathFilter::EntryKindHint entryKind = {});
     void flushPendingRename(bool recoverCaseChange = true, const std::wstring *nextOldName = nullptr);
     bool isIgnoredDirectory(const std::wstring &fileName);
     void reportContents(const std::wstring &directory);
@@ -62,6 +65,7 @@ class Watcher
     HANDLE openDirectory(const std::wstring &path);
 
     bool retryWithNetworkBuffer(DWORD error);
+    bool useClassicRead(DWORD error);
     void allocateWriteBuffer();
 
     std::string getUTF8Directory(std::wstring path) ;
@@ -93,6 +97,7 @@ class Watcher
 
     // The size of the next reads' buffer. Only used on the watcher thread.
     std::size_t mBufferSize;
+    decltype(&ReadDirectoryChangesExW) mReadExtendedChanges = nullptr;
     std::vector<BYTE> mReadBuffer, mWriteBuffer;
 #ifdef NSFW_TEST_FAULTS_1
     // NSFW_TEST_READ_FAULT, read when the watcher is created: network-sync and network-async fail the reads of a
@@ -115,6 +120,7 @@ class Watcher
     unsigned mAbortedReads = 0;
     // The old name of a rename whose new name hasn't been read yet, empty if none. Only used on the watcher thread.
     std::wstring mPendingOldName;
+    PathFilter::Kind mPendingOldEntryKind = PathFilter::Kind::UNKNOWN;
     std::size_t mPendingParentModifications = 0;
     static constexpr ULONGLONG NO_DEADLINE = static_cast<ULONGLONG>(-1);
     ULONGLONG mRenameDeadline = NO_DEADLINE;

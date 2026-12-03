@@ -303,6 +303,11 @@ void InotifyService::dispatch(EventType action, int wd, std::string name, bool f
   if (!mTree->getPath(path, wd)) {
     return;
   }
+  // The target's own notification can arrive before an ignore-rule change has pruned its watch.
+  if (action == MODIFIED && name.empty() && kind == PathFilter::Kind::FILE && mFilter->respectsGitignore() &&
+    mFilter->isDirectoryIgnored(path, name)) {
+    return;
+  }
   // A creation replaces nothing: a removal or a move away forgot what was at that path. And a late IN_CREATE of a
   // directory the tree already scanned mustn't make the filter forget the rules that scan used.
   noteEntry(wd, path, name, action == DELETED);
@@ -310,7 +315,7 @@ void InotifyService::dispatch(EventType action, int wd, std::string name, bool f
   bool reportedByScan = fromInCreate && mTree->isReportedByScan(wd, name);
   if (!reportedByScan) {
     if (!mTree->isExcludedEntry(path, name)) {
-      mQueue->enqueue(action, path, name, "", "", filterKind, kind);
+      mQueue->enqueue(action, path, name, "", "", filterKind, kind, kind);
     } else if (action != MODIFIED && !mTree->isRootExcluded()) {
       mQueue->refreshExcludedLink(path, name);
     }
@@ -342,14 +347,14 @@ void InotifyService::reportRename(const std::string &fromPath, const std::string
     if (toExcluded) mQueue->refreshExcludedLink(toPath, toName);
   }
   if (!fromExcluded && !toExcluded) {
-    mQueue->enqueue(RENAMED, fromPath, fromName, toPath, toName, filterKind, kind);
+    mQueue->enqueue(RENAMED, fromPath, fromName, toPath, toName, filterKind, kind, kind);
   } else if (!fromExcluded) {
     if (filterKind == PathFilter::Kind::UNKNOWN && mFilter->isActive()) {
       filterKind = PathFilter::kindOf(toPath, toName);
     }
-    mQueue->enqueue(DELETED, fromPath, fromName, "", "", filterKind, kind);
+    mQueue->enqueue(DELETED, fromPath, fromName, "", "", filterKind, kind, kind);
   } else if (!toExcluded) {
-    mQueue->enqueue(CREATED, toPath, toName, "", "", filterKind, kind);
+    mQueue->enqueue(CREATED, toPath, toName, "", "", filterKind, kind, kind);
   }
 }
 
@@ -418,7 +423,7 @@ void InotifyService::createDirectory(int wd, std::string name, bool fromInCreate
 EmitCreatedEvent InotifyService::emitCreated() {
   return [this](std::string directory, std::string file, PathFilter::Kind kind) {
     if (!mTree->isExcludedEntry(directory, file)) {
-      mQueue->enqueue(CREATED, directory, file, "", "", PathFilter::Kind::UNKNOWN, kind);
+      mQueue->enqueue(CREATED, directory, file, "", "", PathFilter::Kind::UNKNOWN, kind, kind);
     }
   };
 }
@@ -514,7 +519,8 @@ void InotifyService::renameDirectory(int fromWd, std::string fromName, int toWd,
       }
       if (!renamed) {
         if (!mTree->isExcludedEntry(fromPath, fromName)) {
-          mQueue->enqueue(DELETED, fromPath, fromName, "", "", PathFilter::Kind::DIRECTORY, PathFilter::Kind::DIRECTORY);
+          const auto directoryKind = PathFilter::Kind::DIRECTORY;
+          mQueue->enqueue(DELETED, fromPath, fromName, "", "", directoryKind, directoryKind, directoryKind);
         }
       } else if (mTree->getPath(toPath, toWd)) {
         reportRename(fromPath, fromName, toPath, toName, PathFilter::Kind::DIRECTORY, PathFilter::Kind::DIRECTORY);

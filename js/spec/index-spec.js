@@ -2741,6 +2741,7 @@ describe('Node Sentinel File Watcher', function() {
     }
 
     function matches(event, filePath) {
+      if (event.file === '') return event.directory === filePath;
       return event.directory === path.dirname(filePath) &&
         (event.file === path.basename(filePath) || event.oldFile === path.basename(filePath));
     }
@@ -4947,9 +4948,14 @@ describe('Node Sentinel File Watcher', function() {
     describe('by patterns and ignore files', function() {
       const inPath = path.join(workDir, 'test4');
       const isLinux = process.platform === 'linux';
+      const localGitignore = {
+        respectGitignore: true,
+        gitignoreConfig: { infoExcludePath: null, excludesFilePath: null }
+      };
 
       // A file written over: macOS can report it as created, as FSEvents merges the changes of a path.
       const CHANGED = [nsfw.actions.CREATED, nsfw.actions.MODIFIED];
+      const LINK_CREATED = process.platform === 'darwin' ? CHANGED : nsfw.actions.CREATED;
 
       // The most inotify watches above before this process held while action ran, sampled every 10 ms.
       async function peakWatchesDuring(before, action) {
@@ -5220,6 +5226,119 @@ describe('Node Sentinel File Watcher', function() {
           await actual.observe(topLevel, CHANGED, () => fsp.writeFile(topLevel, 'Included'));
         }, inPath, { respectGitignore: true });
       });
+
+      it('reports both names of a directory symlink renamed across a directory-only Git rule', async function(t) {
+        await makeRepository('/alias/\n');
+        const target = path.join(inPath, 'target');
+        const alias = path.join(inPath, 'alias');
+        const visible = path.join(inPath, 'visible');
+        const { DELETED, RENAMED } = nsfw.actions;
+        await mkdirp(path.join(target, 'nested'));
+        try {
+          await fsp.symlink(target, alias, 'dir');
+        } catch (error) {
+          if (process.platform === 'win32' && error.code === 'EPERM') {
+            return t.skip('Creating a directory symlink requires additional privileges');
+          }
+          throw error;
+        }
+
+        await withWatchers(inPath, [], async ({ actual, barrier }) => {
+          async function checkDescendant(name) {
+            const file = path.join(target, 'nested', name);
+            await actual.observe(file, CHANGED, () => fsp.writeFile(path.join(alias, 'nested', name), 'Target'));
+            await barrier();
+            assert.deepStrictEqual(new Set(eventsNamed(actual.events, name).map(event => event.directory)),
+              new Set([path.dirname(file)]));
+          }
+
+          await checkDescendant('through-preexisting.file');
+          for (const [source, destination] of [[alias, visible], [visible, alias]]) {
+            const offset = actual.events.length;
+            await actual.observe(source, RENAMED, () => fsp.rename(source, destination));
+            assert.ok(actual.events.slice(offset).some(event => event.action === RENAMED &&
+              event.directory === inPath && event.oldFile === path.basename(source) &&
+              event.newDirectory === inPath && event.newFile === path.basename(destination)));
+          }
+
+          await actual.observe(alias, DELETED, () => remove(alias));
+          await actual.observe(alias, LINK_CREATED, () => fsp.symlink(target, alias, 'dir'));
+          await checkDescendant('through-new.file');
+          await actual.observe(alias, DELETED, () => remove(alias));
+        }, inPath, localGitignore);
+      });
+
+      it('applies each Git ignore source and explicit exclusions to directory symlink entries', async function(t) {
+        await makeRepository('/bare-alias\n/pattern-alias/\n/path-alias/\n');
+        const infoExcludePath = path.join(workDir, 'repo excludes');
+        const excludesFilePath = path.join(workDir, 'user excludes');
+        await fsp.writeFile(infoExcludePath, '/repo-alias/\n');
+        await fsp.writeFile(excludesFilePath, '/user-alias/\n');
+        const target = path.join(inPath, 'target');
+        await fsp.mkdir(target);
+        try {
+          await fsp.symlink(target, path.join(workDir, 'symlink-probe'), 'dir');
+        } catch (error) {
+          if (process.platform === 'win32' && error.code === 'EPERM') {
+            return t.skip('Creating a directory symlink requires additional privileges');
+          }
+          throw error;
+        }
+
+        await withWatchers(inPath, [path.join(inPath, 'path-alias')], async ({ actual, excluded }) => {
+          for (const name of ['repo-alias', 'user-alias']) {
+            const alias = path.join(inPath, name);
+            await actual.observe(alias, LINK_CREATED, () => fsp.symlink(target, alias, 'dir'));
+            await actual.observe(alias, nsfw.actions.DELETED, () => remove(alias));
+          }
+
+          for (const name of ['bare-alias', 'pattern-alias', 'path-alias']) {
+            const alias = path.join(inPath, name);
+            await excluded(alias, undefined, () => fsp.symlink(target, alias, 'dir'));
+            await excluded(alias, nsfw.actions.DELETED, () => remove(alias));
+          }
+        }, inPath, {
+          respectGitignore: true,
+          excludedPatterns: ['/pattern-alias/'],
+          gitignoreConfig: { infoExcludePath, excludesFilePath }
+        });
+      });
+
+      it('preserves explicit directory patterns for a link whose file target is removed',
+        { skip: process.platform === 'win32' }, async function() {
+          await makeRepository('');
+          const target = path.join(inPath, 'target.file');
+          const alias = path.join(inPath, 'alias');
+          await fsp.writeFile(target, 'Target');
+          const options = { ...localGitignore, excludedPatterns: ['/alias/'] };
+          await withWatchers(inPath, [], async ({ actual }) => {
+            await actual.observe(alias, LINK_CREATED, () => fsp.symlink(target, alias));
+            await actual.observe(alias, nsfw.actions.DELETED, () => remove(target));
+          }, inPath, options);
+        });
+
+      it('still ignores a real directory and its descendants under a directory-only Git rule', async function() {
+        await makeRepository('/alias/\n');
+        const alias = path.join(inPath, 'alias');
+        const descendant = path.join(alias, 'ignored.file');
+        await withWatchers(inPath, [], async ({ excluded }) => {
+          await excluded(alias, undefined, () => fsp.mkdir(alias));
+          await excluded(descendant, undefined, () => fsp.writeFile(descendant, 'Ignored'));
+          await excluded(alias, nsfw.actions.DELETED, () => remove(alias));
+        }, inPath, localGitignore);
+      });
+
+      it('matches a Windows junction with a directory-only Git rule', { skip: process.platform !== 'win32' },
+        async function() {
+          await makeRepository('/alias/\n');
+          const target = path.join(inPath, 'target');
+          const alias = path.join(inPath, 'alias');
+          await fsp.mkdir(target);
+          await withWatchers(inPath, [], async ({ excluded }) => {
+            await excluded(alias, nsfw.actions.CREATED, () => fsp.symlink(target, alias, 'junction'));
+            await excluded(alias, nsfw.actions.DELETED, () => fsp.rmdir(alias));
+          }, inPath, localGitignore);
+        });
 
       it('lets the patterns take precedence over the ignore files', async function() {
         await makeRepository('*.tmp\n');
@@ -6021,6 +6140,91 @@ describe('Node Sentinel File Watcher', function() {
           } finally {
             await watch.stop();
           }
+        });
+
+        it('prunes an outside target under a directory symlink matched by a directory-only Git rule', async function() {
+          await makeRepository('/alias/\n');
+          const target = path.join(workDir, 'test5', 'folder5');
+          const alias = path.join(inPath, 'alias');
+          const file = path.join(alias, 'outside.file');
+          await fsp.symlink(target, alias, 'dir');
+          await withWatchers(inPath, [], async ({ excluded }) => {
+            await excluded(file, nsfw.actions.CREATED, () => fsp.writeFile(file, 'Outside'));
+          }, inPath, localGitignore);
+        });
+
+        it('ignores target metadata as soon as a directory-only rule matches the alias', async function() {
+          await makeRepository('');
+          const target = path.join(workDir, 'test5', 'folder5');
+          const alias = path.join(inPath, 'alias');
+          await fsp.symlink(target, alias, 'dir');
+          await withWatchers(inPath, [], async ({ excluded }) => {
+            await excluded(alias, nsfw.actions.MODIFIED, () => {
+              fs.writeFileSync(path.join(inPath, '.gitignore'), '/alias/\n');
+              fs.chmodSync(target, 0o700);
+            });
+          }, inPath, localGitignore);
+        });
+
+        it('reports an ignored directory alias entry when its parent is moved into the watch', async function() {
+          await makeRepository('alias/\n');
+          const source = path.join(workDir, 'test5', 'prepared');
+          const destination = path.join(inPath, 'incoming');
+          await fsp.mkdir(source);
+          await fsp.symlink(path.join(workDir, 'test5', 'folder5'), path.join(source, 'alias'), 'dir');
+          const alias = path.join(destination, 'alias');
+
+          await withWatchers(inPath, [], async ({ actual, excluded }) => {
+            await actual.observe(alias, nsfw.actions.CREATED, () => fsp.rename(source, destination));
+            await excluded(path.join(alias, 'nested.file'), nsfw.actions.CREATED,
+              () => fsp.writeFile(path.join(alias, 'nested.file'), 'Target changes'));
+          }, inPath, localGitignore);
+        });
+
+        it('reports a moved-in symlink when Git also ignores its physical target', async function() {
+          await makeRepository('alias/\n/target/\n');
+          const target = path.join(inPath, 'target');
+          const source = path.join(workDir, 'test5', 'prepared');
+          const destination = path.join(inPath, 'incoming');
+          await fsp.mkdir(target);
+          await fsp.mkdir(source);
+          await fsp.symlink(target, path.join(source, 'alias'), 'dir');
+          const alias = path.join(destination, 'alias');
+
+          await withWatchers(inPath, [], async ({ actual, excluded }) => {
+            await actual.observe(alias, nsfw.actions.CREATED, () => fsp.rename(source, destination));
+            const file = path.join(target, 'nested.file');
+            await excluded(file, nsfw.actions.CREATED, () => fsp.writeFile(file, 'Target changes'));
+            assert.deepStrictEqual(eventsNamed(actual.events, 'nested.file'), []);
+          }, inPath, localGitignore);
+        });
+
+        it('keeps a moved-in link hidden when its target is rejected by an explicit pattern', async function() {
+          await makeRepository('alias/\n');
+          const hidden = path.join(inPath, 'hidden');
+          const source = path.join(workDir, 'test5', 'prepared');
+          const destination = path.join(inPath, 'incoming');
+          await fsp.mkdir(hidden);
+          await fsp.mkdir(source);
+          await fsp.symlink(hidden, path.join(source, 'alias'), 'dir');
+          const options = { ...localGitignore, excludedPatterns: ['/hidden/'] };
+          await withWatchers(inPath, [], async ({ excluded }) => {
+            const alias = path.join(destination, 'alias');
+            await excluded(alias, nsfw.actions.CREATED, () => fsp.rename(source, destination));
+          }, inPath, options);
+        });
+
+        it('keeps an ignored symlink hidden when a directory-only negation permits its target', async function() {
+          await makeRepository('/alias\n!/alias/\n');
+          const target = path.join(workDir, 'test5', 'folder5');
+          const alias = path.join(inPath, 'alias');
+          await fsp.symlink(target, alias, 'dir');
+          await withWatchers(inPath, [], async ({ actual, excluded }) => {
+            await actual.observe(path.join(alias, 'nested.file'), nsfw.actions.CREATED,
+              () => fsp.writeFile(path.join(target, 'nested.file'), 'Target changes'));
+            await excluded(alias, nsfw.actions.MODIFIED, () => fsp.chmod(target, 0o700));
+            await excluded(alias, nsfw.actions.DELETED, () => fsp.unlink(alias));
+          }, inPath, localGitignore);
         });
 
         it('does not watch the directories it ignores', async function() {

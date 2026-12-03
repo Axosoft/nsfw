@@ -14,6 +14,58 @@ describe('inotify aliases (slow)', { skip: process.platform !== 'linux' }, funct
     whileScanning, expectWatched
   } = fixture();
 
+  it('uses the inotify entry type when replaying changes before the path can be looked up', async function() {
+    await fsp.mkdir(path.join(watchedPath, '.git'));
+    await fsp.writeFile(path.join(watchedPath, '.gitignore'), '/alias/\n');
+    const alias = path.join(watchedPath, 'alias');
+    const link = path.join(watchedPath, 'link');
+    const final = path.join(watchedPath, 'final');
+    await fsp.symlink(outsidePath, link);
+    await watchWhile(async events => {
+      await whileHeld(async () => {
+        await fsp.mkdir(alias);
+        await fsp.rmdir(alias);
+        await fsp.rename(link, alias);
+        await fsp.rename(alias, final);
+        await fsp.symlink(outsidePath, alias);
+        await fsp.unlink(alias);
+      });
+      await barrier(events);
+      const { CREATED, DELETED, RENAMED } = nsfw.actions;
+      const changes = events.filter(event => event.file === 'alias' || event.oldFile === 'alias' ||
+        event.newFile === 'alias');
+      assert.deepStrictEqual(changes.map(event => [event.action, event.file || event.oldFile, event.newFile]), [
+        [RENAMED, 'link', 'alias'],
+        [RENAMED, 'alias', 'final'],
+        [CREATED, 'alias', undefined],
+        [DELETED, 'alias', undefined]
+      ]);
+    }, [], { respectGitignore: true, gitignoreConfig: { infoExcludePath: null, excludesFilePath: null } });
+  });
+
+  it('uses the native type for Git after an explicit directory negation misses the current target', async function() {
+    await fsp.mkdir(path.join(watchedPath, '.git'));
+    await fsp.writeFile(path.join(watchedPath, '.gitignore'), '/alias/\n');
+    const alias = path.join(watchedPath, 'alias');
+    const target = path.join(outsidePath, 'file');
+    await fsp.writeFile(target, 'Target');
+    await watchWhile(async events => {
+      await whileHeld(async () => {
+        await fsp.mkdir(alias);
+        await fsp.rmdir(alias);
+        await fsp.symlink(target, alias);
+      });
+      await barrier(events);
+      assert.deepStrictEqual(events.filter(event => event.file === 'alias').map(event => event.action), [
+        nsfw.actions.CREATED
+      ]);
+    }, [], {
+      respectGitignore: true,
+      excludedPatterns: ['!/alias/'],
+      gitignoreConfig: { infoExcludePath: null, excludesFilePath: null }
+    });
+  });
+
   describe('with a real directory excluded', function() {
     it('skips links before or after the excluded entry and links to its descendants', async function() {
       const early = path.join(watchedPath, 'a-blocked');

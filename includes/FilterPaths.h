@@ -17,6 +17,10 @@ std::wstring toWide(const std::string &value);
 std::string fromWide(const std::wstring &value);
 #endif
 EntryKind lookUp(const std::string &path);
+EntryKind lookUpEntry(const std::string &path);
+#if defined(_WIN32)
+EntryKind entryKindFromAttributes(unsigned long attributes, unsigned long reparseTag);
+#endif
 ReadResult readFile(const std::string &path, std::string &contents, bool ignoreFile = false);
 size_t rootLength(const std::string &path);
 std::string join(const std::string &directory, const std::string &name);

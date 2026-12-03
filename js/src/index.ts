@@ -945,8 +945,12 @@ namespace nsfw {
     excludedPatterns?: string[];
     /**
      * Excludes what git ignores in the repository the watched path is in: its `.gitignore` files, which are read
-     * again when they change, its `info/exclude` and the user's `core.excludesFile`. The watched path itself is
-     * never excluded. Outside a repository it has no effect. Set at creation. Only for a watched directory.
+     * again when they change, its `info/exclude` and the user's `core.excludesFile`. Git rules treat symlink entries
+     * as files. A rule `alias/` excludes a directory or Windows junction named `alias` and prunes traversal
+     * through a symlink named `alias`, while allowing events for the symlink itself. On Windows, a removal or rename
+     * without type information can be filtered as a directory, as can a creation handled before NTFS tags the link.
+     * The watched path is never excluded. Outside a repository it has no effect. Set at creation.
+     * Only for a watched directory.
      * Defaults to false.
      */
     respectGitignore?: boolean;

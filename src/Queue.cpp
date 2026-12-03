@@ -146,7 +146,8 @@ void EventQueue::enqueue(
   const std::string &toDirectory,
   const std::string &toFile,
   PathFilter::Kind filterKind,
-  PathFilter::Kind kind
+  PathFilter::Kind kind,
+  PathFilter::EntryKindHint entryKind
 ) {
   // The run ends with the error: the filter and the symlinks it would keep up to date go with it.
   if (mOverflowed) return;
@@ -163,7 +164,7 @@ void EventQueue::enqueue(
       type == MODIFIED ? SymlinkIndex::Change::MODIFIED : SymlinkIndex::Change::DELETED;
     symlinks->eventHappened(change, type == RENAMED, fromDirectory, fromFile, toDirectory, toFile, derived);
   }
-  judge(eventEpoch, type, fromDirectory, fromFile, toDirectory, toFile, filterKind, kind);
+  judge(eventEpoch, type, fromDirectory, fromFile, toDirectory, toFile, filterKind, kind, entryKind);
   for (const SymlinkIndex::Derived &event : derived) {
     judgeDerived(eventEpoch, event);
   }
@@ -177,7 +178,8 @@ void EventQueue::judge(
   const std::string &toDirectory,
   const std::string &toFile,
   PathFilter::Kind filterKind,
-  PathFilter::Kind kind
+  PathFilter::Kind kind,
+  PathFilter::EntryKindHint entryKind
 ) {
   std::shared_ptr<PathFilter> filter;
   bool watcherNotesEntries;
@@ -212,14 +214,14 @@ void EventQueue::judge(
   }
 
   if (type == DELETED) {
-    if (!filter->isRemovalIgnored(fromDirectory, fromFile, filterKind)) {
+    if (!filter->isRemovalIgnored(fromDirectory, fromFile, filterKind, entryKind)) {
       push(eventEpoch, type, fromDirectory, fromFile, "", "", kind);
     }
     return;
   }
   if (type != RENAMED) {
     bool replacedReported = false;
-    if (!filter->isReplacementIgnored(fromDirectory, fromFile, filterKind, replacedReported)) {
+    if (!filter->isReplacementIgnored(fromDirectory, fromFile, filterKind, entryKind, replacedReported)) {
       push(eventEpoch, type, fromDirectory, fromFile, "", "", kind);
     } else if (replacedReported) {
       // An entry of another kind the filter saw there, which the watcher didn't tell about.
@@ -231,9 +233,9 @@ void EventQueue::judge(
   if (filterKind == PathFilter::Kind::UNKNOWN) {
     filterKind = PathFilter::kindOf(toDirectory, toFile);
   }
-  const bool fromIgnored = filter->isRemovalIgnored(fromDirectory, fromFile, filterKind);
+  const bool fromIgnored = filter->isRemovalIgnored(fromDirectory, fromFile, filterKind, entryKind);
   bool replacedReported = false;
-  const bool toIgnored = filter->isReplacementIgnored(toDirectory, toFile, filterKind, replacedReported);
+  const bool toIgnored = filter->isReplacementIgnored(toDirectory, toFile, filterKind, entryKind, replacedReported);
   if (toIgnored && replacedReported) {
     push(eventEpoch, DELETED, toDirectory, toFile, "", "", PathFilter::Kind::UNKNOWN);
   }

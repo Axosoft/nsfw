@@ -221,6 +221,7 @@ describe('inotify moves (slow)', { skip: process.platform !== 'linux' }, functio
       '    raise OSError(error, os.strerror(error))'
     ].join('\n');
     const result = cp.spawnSync('python3', ['-c', script, from, to], { encoding: 'utf8' });
+    if (result.error?.code === 'ENOENT') return false;
     if (result.error) throw result.error;
     if (result.status === 77) return false;
     assert.strictEqual(result.status, 0, result.stderr);

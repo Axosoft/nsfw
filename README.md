@@ -152,6 +152,9 @@ the ignore files. Among Git's files, the nearest `.gitignore` wins, followed by 
 `info/exclude`, then the user excludes file. Set when the watcher is created. Default `false`. Nested repositories
 use the outer repository's rules.
 
+If matching a pattern reaches the native recursion limit, it counts as a match only for a negation.
+This keeps potentially included paths observable.
+
 Git ignore rules treat a symlink entry as a file, even when it points to a directory.
 With `alias/`, nsfw reports the creation, removal and rename of a symlink named `alias`, while ignoring a real
 directory named `alias` and changes under the symlink's path. Changes in the target can still be reported at its own

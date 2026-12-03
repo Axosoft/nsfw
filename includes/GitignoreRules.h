@@ -25,7 +25,4 @@ enum class GitignoreMatch { NONE, IGNORED, INCLUDED };
 GitignoreMatch matchGitignoreRules(const GitignoreRules &rules, const std::string &relative, bool isDirectory,
   bool caseSensitive);
 
-// Git's wildmatch() with WM_PATHNAME.
-bool globMatch(const std::string &pattern, const std::string &text, bool caseSensitive);
-
 #endif

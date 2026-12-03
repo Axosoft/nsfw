@@ -24,16 +24,18 @@ public:
     mCaseSensitive(caseSensitive),
     mMemoized(strstr(pattern, "**") != NULL) {}
 
-  bool matches(const char *text) const {
+  bool matches(const char *text, bool matchOnDepthLimit) const {
     mText = text;
     mMemo.clear();
-    return match(mPattern, text) == MATCH;
+    const Result result = match(mPattern, text, 0);
+    return result == MATCH || (result == DEPTH_LIMIT && matchOnDepthLimit);
   }
 
 private:
   // As in wildmatch: ABORT_ALL once the text ran out, ABORT_TO_STARSTAR once a '/' stopped a '*', which no other
   // length of an earlier '*' gets past either. They keep a pattern with many '*' from backtracking exponentially.
-  enum Result { MATCH, NO_MATCH, ABORT_ALL, ABORT_TO_STARSTAR };
+  enum Result { MATCH, NO_MATCH, ABORT_ALL, ABORT_TO_STARSTAR, DEPTH_LIMIT };
+  static constexpr size_t MAX_MATCH_DEPTH = 512;
 
   bool same(char a, char b) const {
     return mCaseSensitive ? a == b : lowerAscii(a) == lowerAscii(b);
@@ -121,21 +123,26 @@ private:
   // Each "**" tries the rest of the pattern at every '/' left, and the next one again within each try: remembering what
   // each pattern and text position gave keeps a pattern with several of them from taking exponential time, as git's
   // own matcher can.
-  Result match(const char *p, const char *t) const {
+  Result match(const char *p, const char *t, size_t depth) const {
+    if (depth > MAX_MATCH_DEPTH) {
+      return DEPTH_LIMIT;
+    }
     if (!mMemoized) {
-      return matchFrom(p, t);
+      return matchFrom(p, t, depth);
     }
     const uint64_t key = ((uint64_t)(p - mPattern) << 32) | (uint64_t)(t - mText);
     auto found = mMemo.find(key);
     if (found != mMemo.end()) {
       return found->second;
     }
-    const Result result = matchFrom(p, t);
-    mMemo.emplace(key, result);
+    const Result result = matchFrom(p, t, depth);
+    if (result != DEPTH_LIMIT) {
+      mMemo.emplace(key, result);
+    }
     return result;
   }
 
-  Result matchFrom(const char *p, const char *t) const {
+  Result matchFrom(const char *p, const char *t, size_t depth) const {
     for (; *p != '\0'; ++p, ++t) {
       const char c = *t;
       if (c == '\0' && *p != '*') {
@@ -165,7 +172,10 @@ private:
             const char *next = p + 1;
             if (*next == '\0' || *next == '/' || (next[0] == '\\' && next[1] == '/')) {
               // "**/" also matches no directory at all.
-              if (*next == '/' && match(next + 1, t) == MATCH) return MATCH;
+              if (*next == '/') {
+                const Result result = match(next + 1, t, depth + 1);
+                if (result == MATCH || result == DEPTH_LIMIT) return result;
+              }
               matchSlash = true;
             }
           }
@@ -181,7 +191,7 @@ private:
             break;
           }
           for (; *t != '\0'; ++t) {
-            const Result result = match(p, t);
+            const Result result = match(p, t, depth + 1);
             if (result != NO_MATCH) {
               if (!matchSlash || result != ABORT_TO_STARSTAR) return result;
             } else if (!matchSlash && *t == '/') {
@@ -203,16 +213,6 @@ private:
   mutable const char *mText = NULL;
   mutable std::unordered_map<uint64_t, Result> mMemo;
 };
-
-}
-
-bool globMatch(const std::string &pattern, const std::string &text, bool caseSensitive) {
-  return Glob(pattern.c_str(), caseSensitive).matches(text.c_str());
-}
-
-namespace {
-
-const size_t MAX_PATTERN_LENGTH = 1024;
 
 }
 
@@ -267,8 +267,7 @@ GitignoreRules parseGitignoreRules(const std::string &content) {
         chain += 3;
       }
     }
-    // Longer than any path it could match, and each '*' nests the matcher once more.
-    if (line.empty() || line.size() > MAX_PATTERN_LENGTH) {
+    if (line.empty()) {
       continue;
     }
     rule.pattern = line;
@@ -286,7 +285,9 @@ GitignoreMatch matchGitignoreRules(const GitignoreRules &rules, const std::strin
     if (rule->directoryOnly && !isDirectory) {
       continue;
     }
-    if (globMatch(rule->pattern, rule->anchored ? relative : name, caseSensitive)) {
+    const std::string &text = rule->anchored ? relative : name;
+    // An uncertain match must never remove coverage: only treat it as a match if it re-includes the path.
+    if (Glob(rule->pattern.c_str(), caseSensitive).matches(text.c_str(), rule->negated)) {
       return rule->negated ? GitignoreMatch::INCLUDED : GitignoreMatch::IGNORED;
     }
   }

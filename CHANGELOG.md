@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.4.1
 
 ### Fixed
 - With `respectGitignore`, a directory-only rule such as `alias/` allows events for the symlink entry `alias`.

@@ -59,6 +59,7 @@ private:
   static const int UNKNOWN_QUEUE_DRAIN_READS = 128;
   struct InotifyRenameEvent {
     uint32_t cookie;
+    uint64_t position;
     bool isDirectory;
     bool isStarted;
     std::string name;

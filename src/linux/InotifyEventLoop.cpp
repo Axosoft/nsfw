@@ -61,7 +61,7 @@ void InotifyEventLoop::abandonRename() {
 
   mRename.isStarted = false;
   if (mRename.isDirectory) {
-    mInotifyService->removeMovedDirectory(mRename.wd, mRename.name);
+    mInotifyService->removeMovedDirectory(mRename.wd, mRename.name, mRename.position);
   } else {
     mInotifyService->remove(mRename.wd, mRename.name, false);
     mInotifyService->revalidateLinks();
@@ -124,7 +124,8 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     }
   };
 
-  auto renameStart = [&event, &isDirectoryEvent, this]() {
+  auto renameStart = [&event, &isDirectoryEvent, this](size_t endOffset) {
+    mRename.position = mInotifyService->mTree->readPosition(endOffset);
     mRename.cookie = event->cookie;
     mRename.isDirectory = isDirectoryEvent;
     mRename.name = event->len > 0 ? event->name : "";
@@ -247,7 +248,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
         remove();
         inotifyService->revalidateLinks(isDirectoryEvent);
       } else {
-        renameStart();
+        renameStart(position + sizeof(struct inotify_event) + event->len);
       }
     } else if (event->mask & (uint32_t)IN_MOVE_SELF) {
       inotifyService->removeDirectory(event->wd);

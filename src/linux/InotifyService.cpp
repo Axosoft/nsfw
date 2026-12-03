@@ -487,9 +487,9 @@ void InotifyService::forgetIncompleteScans() {
   mTree->forgetIncompleteScans();
 }
 
-void InotifyService::removeMovedDirectory(int wd, std::string name) {
+void InotifyService::removeMovedDirectory(int wd, std::string name, uint64_t movePosition) {
   dispatch(DELETED, wd, name, false, PathFilter::Kind::DIRECTORY, PathFilter::Kind::DIRECTORY);
-  mTree->removeMovedDirectory(wd, name, emitCreated());
+  mTree->removeMovedDirectory(wd, name, emitCreated(), movePosition);
   revalidateLinks(true);
 }
 

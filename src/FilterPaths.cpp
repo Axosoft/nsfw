@@ -101,6 +101,31 @@ EntryKind lookUp(const std::string &path) {
 #endif
 }
 
+#if defined(_WIN32)
+EntryKind entryKindFromAttributes(unsigned long attributes, unsigned long reparseTag) {
+  if (attributes == INVALID_FILE_ATTRIBUTES) return EntryKind::UNKNOWN;
+  if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) && reparseTag == IO_REPARSE_TAG_SYMLINK)) {
+    return EntryKind::FILE;
+  }
+  return EntryKind::DIRECTORY;
+}
+#endif
+
+EntryKind lookUpEntry(const std::string &path) {
+#if defined(_WIN32)
+  WIN32_FIND_DATAW data;
+  HANDLE find = FindFirstFileW(toWide(path).c_str(), &data);
+  if (find == INVALID_HANDLE_VALUE) return EntryKind::UNKNOWN;
+  FindClose(find);
+  return entryKindFromAttributes(data.dwFileAttributes, data.dwReserved0);
+#else
+  struct stat file;
+  if (lstat(path.c_str(), &file) != 0) return EntryKind::UNKNOWN;
+  return S_ISDIR(file.st_mode) ? EntryKind::DIRECTORY : EntryKind::FILE;
+#endif
+}
+
 // As git: a larger ignore file is skipped. Every other file read here is far smaller.
 const long long MAX_FILE_SIZE = 100LL * 1024 * 1024;
 

@@ -2040,9 +2040,10 @@ bool InotifyTree::leadsBelowAny(InotifyNode *holder, const std::vector<std::stri
 // recorded, see setRejected(). By the tree's own path first, which takes no lookup on disk.
 // link: whether name is a symlink, if the caller knows. askFilter: false for the excluded paths only.
 // throughLink, if given: set to whether the filter rejected it for where it leads, or for its physical path, which
-// another symlink can change, see recheckFilteredLinks().
+// another symlink can change, see recheckFilteredLinks(). A scan can also ask about a physical exclusion when the
+// lexical path already matches, to decide whether to report the symlink without descending into its target.
 InotifyTree::Rejected InotifyTree::exclusionOfChild(InotifyNode *parent, const std::string &name, Link link,
-  bool askFilter, bool *throughLink) {
+  bool askFilter, bool *throughLink, bool *physicalPatternExclusion) {
   if (throughLink != NULL) {
     *throughLink = false;
   }
@@ -2058,13 +2059,12 @@ InotifyTree::Rejected InotifyTree::exclusionOfChild(InotifyNode *parent, const s
   if (askFilter && mFilter->isActive()) {
     const std::string parentPath = parent->getFullPath();
     if (mFilter->isChildIgnored(parentPath, name, true)) {
+      if (physicalPatternExclusion != nullptr) ignoresPhysicalChild(parent, name, link, physicalPatternExclusion);
       return Rejected::BY_FILTER;
     }
     // Git judges a directory by its physical path, which differs below a symlink: one that either path ignores isn't
     // watched, for the fewest watches.
-    std::string physical;
-    if ((link != Link::NO && leadsToIgnored(InotifyNode::createFullPath(parentPath, name), link == Link::YES)) ||
-      (physicalPathOf(parent, physical) && mFilter->isIgnored(physical, name, PathFilter::Kind::DIRECTORY, true))) {
+    if (ignoresPhysicalChild(parent, name, link, physicalPatternExclusion)) {
       if (throughLink != NULL) {
         *throughLink = true;
       }
@@ -2072,6 +2072,18 @@ InotifyTree::Rejected InotifyTree::exclusionOfChild(InotifyNode *parent, const s
     }
   }
   return Rejected::NO;
+}
+
+bool InotifyTree::ignoresPhysicalChild(InotifyNode *parent, const std::string &name, Link link,
+  bool *excludedByPatterns) {
+  const bool targetIgnored = link != Link::NO &&
+    leadsToIgnored(InotifyNode::createFullPath(parent->getFullPath(), name), link == Link::YES, excludedByPatterns);
+  if (targetIgnored && (excludedByPatterns == nullptr || *excludedByPatterns)) return true;
+
+  std::string physical;
+  const bool physicalIgnored = physicalPathOf(parent, physical) &&
+    mFilter->isDirectoryIgnored(physical, name, true, excludedByPatterns);
+  return targetIgnored || physicalIgnored;
 }
 
 // The physical path of node's directory, when it differs from the tree's because node or one of its ancestors is held
@@ -2112,7 +2124,7 @@ bool InotifyTree::physicalPathOf(int wd, std::string &physical) {
 
 // Whether path is a symlink to a directory the filter ignores in the watched path, whose watches it would take all the
 // same: the filter answers by paths, not by where they lead.
-bool InotifyTree::leadsToIgnored(const std::string &path, bool knownLink) {
+bool InotifyTree::leadsToIgnored(const std::string &path, bool knownLink, bool *excludedByPatterns) {
   struct stat file;
   char physical[PATH_MAX];
   if ((!knownLink && (lstat(path.c_str(), &file) != 0 || !S_ISLNK(file.st_mode))) ||
@@ -2128,13 +2140,14 @@ bool InotifyTree::leadsToIgnored(const std::string &path, bool knownLink) {
     return false;
   }
   const size_t slash = target.find_last_of('/');
-  return mFilter->isIgnored(slash == 0 ? "/" : target.substr(0, slash), target.substr(slash + 1),
-    PathFilter::Kind::DIRECTORY, true);
+  return mFilter->isDirectoryIgnored(slash == 0 ? "/" : target.substr(0, slash), target.substr(slash + 1),
+    true, excludedByPatterns);
 }
 
-InotifyTree::Rejected InotifyTree::rejectionOfChild(InotifyNode *parent, const std::string &name, Link link) {
+InotifyTree::Rejected InotifyTree::rejectionOfChild(InotifyNode *parent, const std::string &name, Link link,
+  bool *physicalPatternExclusion) {
   bool throughLink = false;
-  Rejected rejected = exclusionOfChild(parent, name, link, true, &throughLink);
+  Rejected rejected = exclusionOfChild(parent, name, link, true, &throughLink, physicalPatternExclusion);
   setRejected(parent, name, rejected);
   if (throughLink) {
     mFilteredLinks[parent].insert(name);
@@ -3073,18 +3086,21 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
   if (mTree->recordFilterScanFailure(lookupError ? lookupError : targetError, path)) {
     mTree->setRejected(this, name, Rejected::BY_FILTER);
   }
-  const Rejected rejected = directory ?
-    mTree->rejectionOfChild(this, name, throughSymlink ? Link::YES : Link::NO) : Rejected::NO;
+  const bool reportSymlinkEntry = emitCreatedEvent && reportEntry && throughSymlink &&
+    mTree->mFilter->respectsGitignore();
+  bool physicalPatternExclusion = false;
+  const Rejected rejected = directory ? mTree->rejectionOfChild(this, name,
+    throughSymlink ? Link::YES : Link::NO, reportSymlinkEntry ? &physicalPatternExclusion : nullptr) : Rejected::NO;
   if (rejected != Rejected::NO) {
     eraseFromIndex(mTree->mRejectedLinks, this, name);
     // Only an excluded path can lead a symlink elsewhere into it, see excludesLink(): not a directory only ignored.
     if (rejected != Rejected::BY_FILTER) {
       mTree->excludedEntryFound(mTree->isExcluded(path) ? path : "");
     }
-    return false;
   }
-  if (emitCreatedEvent && reportEntry) {
-    // Not what a symlink leads to: see Event::kind. One gone already is only known by what the scan listed.
+  const bool reportRejectedLink = reportSymlinkEntry && rejected == Rejected::BY_FILTER && !physicalPatternExclusion;
+  if (emitCreatedEvent && reportEntry && (rejected == Rejected::NO || reportRejectedLink)) {
+    // A symlink entry can be reported even when its target is pruned. If it disappeared, use the scan's type.
     PathFilter::Kind kind = PathFilter::Kind::UNKNOWN;
     if (lookupError == 0) {
       kind = directory && !throughSymlink ? PathFilter::Kind::DIRECTORY : PathFilter::Kind::FILE;
@@ -3098,6 +3114,8 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
       reports.untilBytes = std::max(reports.untilBytes, reportedUntil);
     }
   }
+  if (rejected != Rejected::NO) return false;
+
   std::string linkTarget;
   if (directory && throughSymlink && mTree->excludesLink(path, { file.st_dev, file.st_ino }, &linkTarget)) {
     mTree->mRejectedLinks[this].insert(name);

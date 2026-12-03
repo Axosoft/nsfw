@@ -15,9 +15,10 @@ module.exports = function fixture() {
   const markerSignal = watchedPath + '.nsfw-test-one-marker';
   const touch = file => fs.closeSync(fs.openSync(path.join(watchedPath, file), 'w'));
 
-  async function watchWhile(test, excludedPaths = []) {
+  async function watchWhile(test, excludedPaths = [], options = {}) {
     const events = [];
-    const watch = await nsfw(watchedPath, batch => events.push(...batch), { debounceMS: 100, excludedPaths });
+    const watch = await nsfw(watchedPath, batch => events.push(...batch),
+      { debounceMS: 100, excludedPaths, ...options });
     try {
       await watch.start();
       await test(events, watch);

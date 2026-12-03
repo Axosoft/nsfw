@@ -36,10 +36,22 @@ class PathFilter {
 public:
   using Kind = filterpaths::EntryKind;
 
+  struct EntryKindHint {
+    EntryKindHint(Kind kind = Kind::UNKNOWN, bool fromDestination = false, bool remember = false)
+      : kind(kind), fromDestination(fromDestination), remember(remember) {}
+    Kind kind;
+    bool fromDestination;
+    // A name-only backend observed a directory symlink and can reuse its type after the name goes away.
+    bool remember;
+    bool preserveSeenOnModification = false;
+  };
+
   PathFilter(const std::string &watchedPath, const FilterOptions &options);
 
   // Whether any pattern or ignore file may apply. False makes every other call cheap.
   bool isActive() const { return mActive; }
+
+  bool respectsGitignore() const { return mGitignore; }
 
   // Whether the watched path's filesystem tells names apart by case.
   bool isCaseSensitive() const { return mCaseSensitive; }
@@ -64,16 +76,18 @@ public:
   bool isIgnored(const std::string &directory, const std::string &name, Kind kind = Kind::UNKNOWN, bool tree = false);
 
   // Whether the removal of name in directory, or its rename away, is ignored: as its creation was, see judge().
-  bool isRemovalIgnored(const std::string &directory, const std::string &name, Kind kind);
+  bool isRemovalIgnored(const std::string &directory, const std::string &name, Kind kind, EntryKindHint &entryKind);
 
   // Whether a directory named name in directory is ignored, or a directory it is in, by the rules alone: for a watcher
   // that knows it is a directory, whose path may hold something else by now. Neither looks it up nor remembers it.
-  bool isDirectoryIgnored(const std::string &directory, const std::string &name);
+  bool isDirectoryIgnored(const std::string &directory, const std::string &name, bool tree = false,
+    bool *excludedByPatterns = nullptr);
 
   // isIgnored(), which also tells whether an entry of another kind seen there before was reported though this one
   // isn't: a symlink retargeted by renaming another over it, or a file a directory replaced whose removal comes
   // later, judged by what replaced it. That removal then has to be reported.
-  bool isReplacementIgnored(const std::string &directory, const std::string &name, Kind kind, bool &replacedReported);
+  bool isReplacementIgnored(const std::string &directory, const std::string &name, Kind kind,
+    EntryKindHint entryKind, bool &replacedReported);
 
   // What entries were when last seen, gone stale while events weren't judged (paused).
   void forgetSeenKinds();
@@ -113,8 +127,6 @@ public:
   // them when a change applies everywhere: below those only can the answers have changed.
   void takeChanges(std::vector<std::string> &directories, bool &all);
 
-  // What the entry at name in directory is, UNKNOWN if it can't be looked up. Symlinks are followed, as the Linux
-  // watcher follows them to directories.
   static Kind kindOf(const std::string &directory, const std::string &name);
 
   using Rules = GitignoreRules;
@@ -145,8 +157,26 @@ private:
     Answer ignored[2] = { Answer::UNKNOWN, Answer::UNKNOWN };
   };
 
+  struct EntryDecisions {
+    bool asFile;
+    bool asDirectory;
+  };
+
+  struct FilterDecisions {
+    EntryDecisions forFileTarget;
+    EntryDecisions forDirectoryTarget;
+
+    bool differs() const;
+    bool ignores(Kind targetKind, Kind entryKind) const;
+  };
+
+  FilterDecisions decisionsForEntry(const std::string &relative, bool tree);
+  bool isIgnoredByGit(const std::string &relative, bool isDirectory, bool applied, bool conservative);
+
   struct SeenEntry {
     Kind kind;
+    Kind entryKind;
+    bool remember;
     // Keep the spelling when the filesystem key would lose case that affects Git matching.
     std::string spelling;
   };
@@ -165,7 +195,7 @@ private:
   const CachedRules &rulesOf(CachedRules &cached, const std::string &file);
   bool isInGitDirectory(const std::string &path) const;
   std::string comparable(const std::string &path) const;
-  void dropBelow(const std::string &entry);
+  void dropBelow(const std::string &entry, bool dropSeen = true);
   void markStaleBelow(const std::string &entry);
   void moveBelow(const std::string &from, const std::string &to);
   void refreshIgnoreFileOf(const std::string &entry);
@@ -174,7 +204,7 @@ private:
   void markInfoExcludeIfBelow(const std::string &directory, const std::string &name);
   bool splitTrailing(std::string &directory, std::string &name) const;
   bool judge(const std::string &directory, const std::string &name, Kind kind, bool gone, bool tree,
-    bool *replacedReported);
+    bool *replacedReported, EntryKindHint entryKind = {}, EntryKindHint *removedEntryKind = nullptr);
   bool isAncestorIgnored(const std::string &path, bool tree);
   std::string relativeOf(const std::string &path) const;
   bool tellsKindsApart(const std::string &relative);

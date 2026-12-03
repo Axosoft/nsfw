@@ -107,9 +107,15 @@ void PathFilter::setPatterns(const std::vector<std::string> &patterns) {
       continue;
     }
     // Gone, or a symlink leading nowhere: kept for its removal, as judge() keeps it.
+    auto &seen = mSeenKinds.at(entry.first);
     const Kind actual = kindOf(mWatchedPath, entry.second);
     if (actual != Kind::UNKNOWN) {
-      mSeenKinds.at(entry.first).kind = actual;
+      seen.kind = actual;
+    }
+    // A name-only watcher still needs the old entry's evidence if this path has a replacement waiting in its queue.
+    if (mGitignore && !seen.remember) {
+      const Kind entryKind = lookUpEntry(fromGeneric(join(mWatchedPath, entry.second)));
+      if (entryKind != Kind::UNKNOWN) seen.entryKind = entryKind;
     }
   }
 }
@@ -123,8 +129,7 @@ std::string PathFilter::relativeOf(const std::string &path) const {
 bool PathFilter::tellsKindsApart(const std::string &relative) {
   // Asked both before and after setPatterns() changes the patterns.
   startJudging();
-  return !isAncestorIgnored(relative, false) &&
-    isIgnoredBelowWatched(relative, false) != isIgnoredBelowWatched(relative, true);
+  return !isAncestorIgnored(relative, false) && decisionsForEntry(relative, false).differs();
 }
 
 void PathFilter::commitPatterns() {
@@ -422,11 +427,16 @@ bool PathFilter::isIgnoredBelowWatched(const std::string &relative, bool isDirec
 
 // applied: by the rules the tree applied rather than the ones in force.
 bool PathFilter::isIgnoredBy(const std::string &relative, bool isDirectory, bool applied, bool conservative) {
-  GitignoreMatch match = matchGitignoreRules(applied ? mAppliedPatterns : mPatterns, relative, isDirectory, mCaseSensitive);
+  const auto match = matchGitignoreRules(applied ? mAppliedPatterns : mPatterns, relative, isDirectory, mCaseSensitive);
+  return match == GitignoreMatch::NONE ? isIgnoredByGit(relative, isDirectory, applied, conservative)
+                                     : match == GitignoreMatch::IGNORED;
+}
+
+bool PathFilter::isIgnoredByGit(const std::string &relative, bool isDirectory, bool applied, bool conservative) {
   const std::string path = toBase(relative);
-  if (match != GitignoreMatch::NONE || !mGitignore || isInGitDirectory(path)) {
-    return match == GitignoreMatch::IGNORED;
-  }
+  if (!mGitignore || isInGitDirectory(path)) return false;
+
+  GitignoreMatch match = GitignoreMatch::NONE;
   // A .gitignore closer to the path takes precedence over the ones above it.
   size_t slash = path.rfind('/');
   DirectoryState *directory = &directoryOf(slash == std::string::npos ? "" : path.substr(0, slash));
@@ -473,18 +483,35 @@ bool PathFilter::isIgnored(const std::string &directory, const std::string &name
   return judge(directory, name, kind, false, tree, NULL);
 }
 
-bool PathFilter::isRemovalIgnored(const std::string &directory, const std::string &name, Kind kind) {
-  return judge(directory, name, kind, true, false, NULL);
+bool PathFilter::isRemovalIgnored(const std::string &directory, const std::string &name, Kind kind,
+  EntryKindHint &entryKind) {
+  return judge(directory, name, kind, true, false, NULL, entryKind, &entryKind);
 }
 
-bool PathFilter::isDirectoryIgnored(const std::string &directory, const std::string &name) {
+bool PathFilter::isDirectoryIgnored(const std::string &directory, const std::string &name, bool tree,
+  bool *excludedByPatterns) {
   std::string path;
   if (!mActive || !toEntry(directory, name, path)) {
     return false;
   }
   std::lock_guard<std::mutex> lock(mMutex);
   startJudging();
-  return isAncestorIgnored(path, false) || isIgnoredBelowWatched(path, true);
+  const bool ignored = isAncestorIgnored(path, tree) || isIgnoredBelowWatched(path, true, tree);
+  if (ignored && excludedByPatterns != nullptr) {
+    for (std::string ancestor = path; !ancestor.empty();) {
+      const auto excluded = [&](const Rules &rules) {
+        return matchGitignoreRules(rules, ancestor, true, mCaseSensitive) == GitignoreMatch::IGNORED;
+      };
+      if (excluded(mPatterns) || (tree && mPatternsDiverged && excluded(mAppliedPatterns))) {
+        *excludedByPatterns = true;
+        break;
+      }
+      const auto separator = ancestor.rfind('/');
+      if (separator == std::string::npos) break;
+      ancestor.resize(separator);
+    }
+  }
+  return ignored;
 }
 
 // Nothing in an ignored directory can be included again, as in git. Asked once per directory, top-down, while the
@@ -527,62 +554,118 @@ void PathFilter::startJudging() {
 }
 
 bool PathFilter::isReplacementIgnored(const std::string &directory, const std::string &name, Kind kind,
-  bool &replacedReported) {
+  EntryKindHint entryKind, bool &replacedReported) {
   replacedReported = false;
-  return judge(directory, name, kind, false, false, &replacedReported);
+  return judge(directory, name, kind, false, false, &replacedReported, entryKind);
+}
+
+bool PathFilter::FilterDecisions::differs() const {
+  return forFileTarget.asFile != forFileTarget.asDirectory ||
+    forFileTarget.asFile != forDirectoryTarget.asFile || forFileTarget.asFile != forDirectoryTarget.asDirectory;
+}
+
+bool PathFilter::FilterDecisions::ignores(Kind targetKind, Kind entryKind) const {
+  const auto &decisions = targetKind == Kind::FILE ? forFileTarget : forDirectoryTarget;
+  const Kind effectiveKind = entryKind == Kind::UNKNOWN ? targetKind : entryKind;
+  return effectiveKind == Kind::FILE ? decisions.asFile : decisions.asDirectory;
+}
+
+PathFilter::FilterDecisions PathFilter::decisionsForEntry(const std::string &relative, bool tree) {
+  if (!mGitignore || tree) {
+    const bool asFile = isIgnoredBelowWatched(relative, false, tree);
+    const bool asDirectory = isIgnoredBelowWatched(relative, true, tree);
+    return {{asFile, asFile}, {asDirectory, asDirectory}};
+  }
+  const auto filePattern = matchGitignoreRules(mPatterns, relative, false, mCaseSensitive);
+  const auto directoryPattern = matchGitignoreRules(mPatterns, relative, true, mCaseSensitive);
+  const bool needsGit = filePattern == GitignoreMatch::NONE || directoryPattern == GitignoreMatch::NONE;
+  const EntryDecisions git{needsGit && isIgnoredByGit(relative, false, false, false),
+    needsGit && isIgnoredByGit(relative, true, false, false)};
+  const bool fileExcluded = filePattern == GitignoreMatch::IGNORED;
+  const bool directoryExcluded = directoryPattern == GitignoreMatch::IGNORED;
+  return {filePattern == GitignoreMatch::NONE ? git : EntryDecisions{fileExcluded, fileExcluded},
+    directoryPattern == GitignoreMatch::NONE ? git : EntryDecisions{directoryExcluded, directoryExcluded}};
 }
 
 bool PathFilter::judge(const std::string &directory, const std::string &name, Kind kind, bool gone, bool tree,
-  bool *replacedReported) {
+  bool *replacedReported, EntryKindHint entryKind, EntryKindHint *removedEntryKind) {
   std::string path;
   if (!mActive || !toEntry(directory, name, path)) {
     return false;
   }
   std::lock_guard<std::mutex> lock(mMutex);
   startJudging();
-  if (isAncestorIgnored(path, tree)) {
-    return true;
-  }
-  const bool asFile = isIgnoredBelowWatched(path, false, tree);
-  const bool asDirectory = isIgnoredBelowWatched(path, true, tree);
-  if (asFile == asDirectory) {
-    return asFile;
-  }
+  const bool ancestorIgnored = isAncestorIgnored(path, tree);
+  const bool mayHaveEntryState = mGitignore && (entryKind.remember || !mSeenKinds.empty());
+  if (ancestorIgnored && !mayHaveEntryState) return true;
+  const auto decisions = ancestorIgnored ? FilterDecisions{{true, true}, {true, true}}
+                                         : decisionsForEntry(path, tree);
+  const bool typeMatters = decisions.differs();
+  if (!typeMatters && !mayHaveEntryState) return decisions.forFileTarget.asFile;
   // Only rules for directories match it: what it is decides. The Linux tree only asks about a directory it holds or
   // one a symlink leads to.
   if (tree && kind == Kind::DIRECTORY) {
-    return asDirectory;
+    return decisions.forDirectoryTarget.asDirectory;
   }
   const std::string basePath = toBase(path);
   const std::string key = keyOf(basePath);
   const bool keepSpelling = mGitignore && mGitignoreCaseSensitive && !mCaseSensitive && basePath != key;
   const auto seen = mSeenKinds.find(key);
-  if (!gone) {
-    // There, as it is now, following a symlink as the watcher does.
-    const Kind actual = kindOf(directory, name);
-    if (actual != Kind::UNKNOWN) {
-      // Seen as another kind: replaced since, its removal maybe not handled yet, or never announced (a rename over it).
-      if (replacedReported != NULL && seen != mSeenKinds.end() && seen->second.kind != actual) {
-        *replacedReported = !(seen->second.kind == Kind::DIRECTORY ? asDirectory : asFile);
-      }
-      mSeenKinds.insert_or_assign(key, SeenEntry{actual, keepSpelling ? basePath : std::string()});
-      return actual == Kind::DIRECTORY ? asDirectory : asFile;
-    }
-    // Already gone: as below, kept for its removal, which then gets the same answer.
-    const Kind was = seen != mSeenKinds.end() ? seen->second.kind : kind == Kind::FILE ? Kind::FILE : Kind::DIRECTORY;
-    mSeenKinds.insert_or_assign(key, SeenEntry{was, keepSpelling ? basePath : std::string()});
-    return was == Kind::FILE ? asFile : asDirectory;
+  if (!typeMatters && !entryKind.remember &&
+      (seen == mSeenKinds.end() || (!gone && !seen->second.remember))) {
+    return decisions.forFileTarget.asFile;
   }
-  // Gone: judged as it was last seen, which is how its creation was judged. A stat now would find whatever replaced
-  // it since, and a watcher reports a removed symlink to a directory as no directory.
-  // Never seen: as the watcher says, else (Windows doesn't tell) as a directory, since a file is rarely named like a
-  // pattern for directories (build/) while a removed node_modules often was there before watching.
-  Kind was = kind;
+  const auto ignored = [&](const SeenEntry &entry) {
+    return decisions.ignores(entry.kind, entry.entryKind);
+  };
+  // A rename's live destination lookup can see a replacement. Prefer the cached source in that case.
+  const Kind knownEntry = gone && entryKind.fromDestination ? Kind::UNKNOWN : entryKind.kind;
+  SeenEntry current{kind, knownEntry, entryKind.remember, keepSpelling ? basePath : std::string()};
   if (seen != mSeenKinds.end()) {
-    was = seen->second.kind;
+    current.kind = seen->second.kind;
+    if (current.entryKind == Kind::UNKNOWN) {
+      current.entryKind = seen->second.entryKind;
+      current.remember = seen->second.remember;
+    }
+  }
+  if (gone) {
+    if (seen != mSeenKinds.end()) mSeenKinds.erase(seen);
+    if (current.entryKind == Kind::UNKNOWN) {
+      current.entryKind = entryKind.kind;
+      current.remember = entryKind.remember;
+    }
+    if (removedEntryKind != nullptr) {
+      *removedEntryKind = {current.entryKind, false, current.remember};
+    }
+    return ignored(current);
+  }
+
+  const Kind actual = kindOf(directory, name);
+  if (actual != Kind::UNKNOWN) current.kind = actual;
+  if (current.kind == Kind::UNKNOWN) current.kind = Kind::DIRECTORY;
+  if (mGitignore && entryKind.kind == Kind::UNKNOWN && !tree) {
+    if (!entryKind.preserveSeenOnModification || current.entryKind == Kind::UNKNOWN) {
+      const std::string native = toGeneric(directory);
+      const std::string path = name.empty() ? withoutTrailingSeparators(native) : join(native, name);
+      const Kind actualEntry = lookUpEntry(fromGeneric(path));
+      if (actualEntry != Kind::UNKNOWN) current.entryKind = actualEntry;
+    }
+    if (entryKind.preserveSeenOnModification && current.entryKind == Kind::FILE &&
+        current.kind == Kind::DIRECTORY) {
+      current.remember = true;
+    }
+  }
+  current.remember = current.remember && current.entryKind == Kind::FILE;
+  if (replacedReported != NULL && seen != mSeenKinds.end()) {
+    *replacedReported = !ignored(seen->second);
+  }
+  const bool result = ignored(current);
+  if (typeMatters || current.remember) {
+    mSeenKinds.insert_or_assign(key, std::move(current));
+  } else if (seen != mSeenKinds.end()) {
     mSeenKinds.erase(seen);
   }
-  return was == Kind::FILE ? asFile : asDirectory;
+  return result;
 }
 
 bool PathFilter::isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory) {
@@ -758,7 +841,7 @@ void PathFilter::entryMoved(const std::string &fromDirectory, const std::string 
   }
   from = toBase(from);
   to = toBase(to);
-  dropBelow(to);
+  dropBelow(to, keyOf(from) != keyOf(to));
   moveBelow(from, to);
   refreshIgnoreFileOf(from);
   refreshIgnoreFileOf(to);
@@ -776,7 +859,7 @@ void PathFilter::forget(const std::string &directory, const std::string &name) {
 }
 
 // The rules read at entry and below it, from "entry/" up to "entry0", '0' following '/', all of them for "", go.
-void PathFilter::dropBelow(const std::string &entry) {
+void PathFilter::dropBelow(const std::string &entry, bool dropSeen) {
   const std::string key = keyOf(entry);
   invalidateDirectories();
   auto drop = [this](std::map<std::string, CachedRules>::iterator cached) {
@@ -794,7 +877,7 @@ void PathFilter::dropBelow(const std::string &entry) {
     below != mDirectoryRules.end() && (key.empty() || below->first < key + "0");) {
     below = drop(below);
   }
-  dropSeenBelow(key);
+  if (dropSeen) dropSeenBelow(key);
 }
 
 // What was seen below the entry at key went with it; the entry itself stays until its own removal is judged, see
@@ -820,7 +903,9 @@ void PathFilter::moveSeenBelow(const std::string &from, const std::string &to) {
       spelling = to + previous.substr(from.size());
       if (spelling == key) spelling.clear();
     }
-    seen.emplace_back(std::move(key), SeenEntry{entry->second.kind, std::move(spelling)});
+    SeenEntry moved = entry->second;
+    moved.spelling = std::move(spelling);
+    seen.emplace_back(std::move(key), std::move(moved));
     entry = mSeenKinds.erase(entry);
   }
   mSeenKinds.insert(seen.begin(), seen.end());

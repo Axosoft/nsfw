@@ -69,6 +69,7 @@ public:
   void releaseBatch(EventBatch &batch);
   // filterKind: what the filter judges the entry as when it is gone, following a symlink as the watchers do; a removed
   // one can't be looked up anymore. kind: what is reported, see Event::kind; for a rename, the entry that moved.
+  // entryKind: the entry's own type at notification time, when the backend can tell. Used by Git ignore rules.
   void enqueue(
     const EventType type,
     const std::string &fromDirectory,
@@ -76,7 +77,8 @@ public:
     const std::string &toDirectory = "",
     const std::string &toFile = "",
     PathFilter::Kind filterKind = PathFilter::Kind::UNKNOWN,
-    PathFilter::Kind kind = PathFilter::Kind::UNKNOWN
+    PathFilter::Kind kind = PathFilter::Kind::UNKNOWN,
+    PathFilter::EntryKindHint entryKind = {}
   );
 
   // Keep a native read together so a removal and its replacement can be delivered in one batch.
@@ -135,7 +137,8 @@ private:
     const std::string &toDirectory,
     const std::string &toFile,
     PathFilter::Kind filterKind,
-    PathFilter::Kind kind
+    PathFilter::Kind kind,
+    PathFilter::EntryKindHint entryKind
   );
   void judgeDerived(uint64_t eventEpoch, const SymlinkIndex::Derived &derived);
   // Moved out under the lock, and freed once it is released: it can be as many events as the limit.

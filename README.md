@@ -150,8 +150,19 @@ As in git, a `.gitignore` that is a symlink or larger than 100 MB is skipped, an
 `.git` directory or anything in it. The watched directory is never excluded either. Outside a repository it has no effect. `excludedPatterns` take precedence over
 the ignore files. Among Git's files, the nearest `.gitignore` wins, followed by parent `.gitignore` files, then
 `info/exclude`, then the user excludes file. Set when the watcher is created. Default `false`. Nested repositories
-use the outer repository's rules. A symlink to a directory counts as a directory for patterns that only match
-directories, since the watcher follows it.
+use the outer repository's rules.
+
+Git ignore rules treat a symlink entry as a file, even when it points to a directory.
+With `alias/`, nsfw reports the creation, removal and rename of a symlink named `alias`, while ignoring a real
+directory named `alias` and changes under the symlink's path. Changes in the target can still be reported at its own
+path if it is watched and visible. A rule `alias` can also exclude the symlink entry. On Windows, a junction counts
+as a directory for Git ignore rules, so `alias/` excludes a junction named `alias`. On Windows filesystems that only
+provide names in change notifications, such as ReFS, nsfw can treat an entry whose type is still unknown as a
+directory. This can filter a removal or split a rename when the destination is already gone. NTFS may deliver a
+creation before assigning a directory symlink its tag. If the link still has no tag or is already gone when the
+creation is handled, that creation can be filtered as a directory.
+Explicit `excludedPaths` and `excludedPatterns` still apply.
+
 As with Git's `safe.directory` check, a repository another user owns (under `sudo`, another than the one who ran it)
 is ignored unless `safe.directory` in the system or
 user config trusts it; on Windows the owner is the user's SID, or the Administrators group they are a member of, as
@@ -209,9 +220,9 @@ file or the patterns changed, is watched again without reporting what it already
 `updateExcludedPaths` includes again. Events are filtered by the rules in force when they happen: once a path is
 excluded, its later changes, its removal included, are not reported even if its creation was. A rename from an included path to an excluded one is reported as a removal, and
 one from an excluded path to an included one as a creation. When only patterns for directories (`build/`) match a
-path, its removal is judged by what it was when last seen, as its creation was, else by what the system tells (on
-Windows nothing, so as a directory: the removal of a file named `build` that was there before watching is not
-reported). `excludedPatterns` and `respectGitignore` only apply to
+path, an explicit pattern uses the type last seen, or the backend's fallback if the type is unknown. Git ignore
+rules use the entry type from the notification when it is available. For a Windows removal without type information,
+an entry that was never seen is treated as a directory. `excludedPatterns` and `respectGitignore` only apply to
 watched directories, not to a watched file.
 - nativeBinding: the addon to use instead of the one nsfw finds next to itself, see
 [Custom binary location](#custom-binary-location): the absolute path to its `.node` file, or the module a `require()`
@@ -351,8 +362,8 @@ reports `FILE`. Windows looks the entry up when it reads the event, so an entry 
 kind (a file removed and a directory created at its path, say) is reported with the kind of the new one.
 
 It is `UNKNOWN` when the system can't tell:
-- On Windows, for a removal: the system doesn't tell what a removed entry was. Nor for any other event of an entry
-  that is already gone when its event is read (a file modified and removed right after, say).
+- On Windows, for a removal and for any other event of an entry that is already gone when its type is looked up
+  for the public event (a file modified and removed right after, for example).
 - On macOS, when FSEvents merged the events of entries of both kinds at the same path (a file replaced by a
   directory, say): for their removal, and for any other event once the entry is gone.
 - On Linux, for an entry reported by the scan of a directory that appeared, when it is gone before the scan could

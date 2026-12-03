@@ -35,6 +35,7 @@ class RunLoop;
 struct FSEventsKinds {
   PathFilter::Kind filter = PathFilter::Kind::UNKNOWN;
   PathFilter::Kind reported = PathFilter::Kind::UNKNOWN;
+  PathFilter::Kind entry = reported;
 };
 
 class FSEventsService {
@@ -123,7 +124,7 @@ private:
   void depart(const Event &event, const RenameSide &side);
   void appear(const std::string &path, const RenameSide &side);
   void createContents(const std::string &directory, uint64_t inode, dev_t device);
-  bool locate(uint64_t inode, std::string &path);
+  bool locate(uint64_t inode, std::string &path, PathFilter::Kind &entryKind);
   void passThrough(const Event &event, const RenameSide &side);
   bool isSinceStart(const struct timespec &time) const;
   bool readAddedTime(const std::string &path, uint64_t inode, struct timespec &added) const;

@@ -578,7 +578,11 @@ void FSEventsService::passThrough(const Event &event, const RenameSide &side) {
   if (side.exists && !side.replaced && !(known && reported == side.inode)) {
     appear(event.path, side);
   } else if (!side.exists && (known || (event.flags & kFSEventStreamEventFlagItemRemoved) != 0)) {
-    remove(event.path, kindsOf(event.flags));
+    auto kinds = kindsOf(event.flags);
+    if (known && reported != event.inode && mFilter && mFilter->respectsGitignore()) {
+      kinds.entry = kinds.filter = PathFilter::Kind::UNKNOWN;
+    }
+    remove(event.path, kinds);
   }
 }
 
@@ -620,7 +624,7 @@ void FSEventsService::arrive(const Event &event, const RenameSide &side) {
   }
   // The entry reported there left, under an event FSEvents coalesced with this one.
   if (known) {
-    remove(event.path, { PathFilter::Kind::UNKNOWN, kindsOf(event.flags).reported });
+    remove(event.path, { PathFilter::Kind::UNKNOWN, kindsOf(event.flags).reported, PathFilter::Kind::UNKNOWN });
   }
   appear(event.path, side);
 }
@@ -655,16 +659,21 @@ void FSEventsService::depart(const Event &event, const RenameSide &side) {
     rememberMissing(event.path, event.inode, true);
   }
   std::string destination;
+  PathFilter::Kind locatedKind = PathFilter::Kind::UNKNOWN;
   // fsgetpath() only looks on the watched path's volume.
   const bool onVolume = side.device == mDevice;
   const bool located = event.inode != 0 && onVolume && (event.flags & kFSEventStreamEventFlagItemIsHardlink) == 0 &&
-    locate(event.inode, destination) && destination != event.path;
+    locate(event.inode, destination, locatedKind) && destination != event.path;
   if (located && !isExcluded(destination)) {
     rename(event.path, destination, event.inode,
-      { PathFilter::Kind::UNKNOWN, reportedKindAt(event.flags, destination) });
+      { PathFilter::Kind::UNKNOWN, reportedKindAt(event.flags, destination), locatedKind });
   } else {
-    if (located) noteExcludedRules(destination);
-    remove(event.path, kindsOf(event.flags), event.inode);
+    auto kinds = kindsOf(event.flags);
+    if (located) {
+      noteExcludedRules(destination);
+      kinds.entry = locatedKind;
+    }
+    remove(event.path, kinds, event.inode);
   }
   if (side.exists && !side.replaced) {
     appear(event.path, side);
@@ -672,7 +681,7 @@ void FSEventsService::depart(const Event &event, const RenameSide &side) {
 }
 
 // Where the entry with inode is now, if its absolute path is inside the watched tree.
-bool FSEventsService::locate(uint64_t inode, std::string &path) {
+bool FSEventsService::locate(uint64_t inode, std::string &path, PathFilter::Kind &entryKind) {
   if (!mCanLocate) {
     return false;
   }
@@ -694,8 +703,12 @@ bool FSEventsService::locate(uint64_t inode, std::string &path) {
   // Another volume mounted below the watched path can hide the one found there. With another hard link, the path
   // found may be that link rather than where the entry went; a directory's link count only counts what it holds.
   struct stat file;
-  return lstat(path.c_str(), &file) == 0 && file.st_dev == mDevice && (uint64_t)file.st_ino == inode &&
-    (S_ISDIR(file.st_mode) || file.st_nlink == 1);
+  if (lstat(path.c_str(), &file) != 0 || file.st_dev != mDevice || (uint64_t)file.st_ino != inode ||
+      (!S_ISDIR(file.st_mode) && file.st_nlink != 1)) {
+    return false;
+  }
+  entryKind = reportedFromMode(file.st_mode);
+  return true;
 }
 
 // A case-insensitive lookup can resolve a spelling that is no longer stored after a rename.
@@ -849,6 +862,9 @@ void FSEventsService::classify(const Event &event, Kinds kinds) {
     if (hasCreation && !known) {
       rememberMissing(event.path, event.inode, true);
     }
+    if (known && reported != event.inode && mFilter && mFilter->respectsGitignore()) {
+      kinds.entry = kinds.filter = PathFilter::Kind::UNKNOWN;
+    }
     remove(event.path, kinds, known ? reported : event.inode);
     return;
   }
@@ -867,7 +883,8 @@ void FSEventsService::classify(const Event &event, Kinds kinds) {
   // The entry reported there was replaced: its flags mix with those of what replaced it, so they only tell its kind
   // when both were of one.
   if (known && isRemoved) {
-    remove(event.path, { PathFilter::Kind::UNKNOWN, kinds.reported });
+    const auto removedKind = reported == event.inode ? kinds.entry : PathFilter::Kind::UNKNOWN;
+    remove(event.path, { PathFilter::Kind::UNKNOWN, kinds.reported, removedKind });
   }
   create(event.path, file.st_ino, { PathFilter::Kind::UNKNOWN, reportedFromMode(file.st_mode) });
 }
@@ -910,7 +927,7 @@ void FSEventsService::dispatch(EventType action, std::string path, Kinds kinds) 
 
   splitFilePath(directory, name, path);
 
-  mQueue->enqueue(action, directory, name, "", "", kinds.filter, kinds.reported);
+  mQueue->enqueue(action, directory, name, "", "", kinds.filter, kinds.reported, kinds.entry);
 }
 
 WatchError FSEventsService::getError() {
@@ -1088,7 +1105,7 @@ void FSEventsService::rename(const std::string &from, const std::string &to, uin
   splitFilePath(fromDirectory, fromName, from);
   splitFilePath(toDirectory, toName, to);
   const bool hiddenSource = mFilter && mFilter->isDirectoryIgnored(fromDirectory, fromName);
-  mQueue->enqueue(RENAMED, fromDirectory, fromName, toDirectory, toName, kinds.filter, kinds.reported);
+  mQueue->enqueue(RENAMED, fromDirectory, fromName, toDirectory, toName, kinds.filter, kinds.reported, kinds.entry);
   // What a directory holds moves along with it, over what the destination held.
   noteReported(to, 0);
   const std::vector<std::pair<std::string, uint64_t>> held(

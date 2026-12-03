@@ -298,12 +298,14 @@ private:
   enum class Rejected { NO, BY_PATH, BY_ALIAS, BY_FILTER };
   enum class Link { UNKNOWN, NO, YES };
   Rejected exclusionOfChild(InotifyNode *parent, const std::string &name, Link link = Link::UNKNOWN,
-    bool askFilter = true, bool *throughLink = nullptr);
+    bool askFilter = true, bool *throughLink = nullptr, bool *physicalPatternExclusion = nullptr);
   bool isFilterRejectedOnly(InotifyNode *parent, const std::string &name) const;
   void forgetFilterRejection(InotifyNode *parent, const std::string &name);
   bool leadsBelowAny(InotifyNode *holder, const std::vector<std::string> &directories);
   bool physicalPathOf(InotifyNode *node, std::string &physical);
-  Rejected rejectionOfChild(InotifyNode *parent, const std::string &name, Link link = Link::UNKNOWN);
+  Rejected rejectionOfChild(InotifyNode *parent, const std::string &name, Link link = Link::UNKNOWN,
+    bool *physicalPatternExclusion = nullptr);
+  bool ignoresPhysicalChild(InotifyNode *parent, const std::string &name, Link link, bool *excludedByPatterns);
   bool rejectsChild(InotifyNode *parent, const std::string &name, Link link = Link::UNKNOWN);
   bool isRejected(InotifyNode *parent, const std::string &name) const;
   void setRejected(InotifyNode *parent, const std::string &name, Rejected rejected);
@@ -543,7 +545,7 @@ private:
   // answers change with its patterns and ignore files too, see excludeFiltered() and includeFiltered().
   std::shared_ptr<PathFilter> mFilter;
   LinkFound mLinkFound;
-  bool leadsToIgnored(const std::string &path, bool knownLink);
+  bool leadsToIgnored(const std::string &path, bool knownLink, bool *excludedByPatterns);
   bool recordFilterScanFailure(int error, const std::string &path);
   std::set<InotifyNode *> mUnscannedRestorations;
   bool mCheckingFilterReload = false;

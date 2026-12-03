@@ -1,16 +1,9 @@
 #include "../../includes/win32/Watcher.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <cwctype>
-
-static
-std::wstring getWStringFileName(LPWSTR cFileName, DWORD length) {
-  LPWSTR nullTerminatedFileName = new WCHAR[length + 1]();
-  memcpy(nullTerminatedFileName, cFileName, length);
-  std::wstring fileName = nullTerminatedFileName;
-  delete[] nullTerminatedFileName;
-  return fileName;
-}
 
 static std::wstring joinPath(const std::wstring &directory, const std::wstring &relativePath) {
   const auto last = directory.find_last_not_of(L"\\/");
@@ -101,8 +94,7 @@ static constexpr DWORD FLUSH_READS_WAIT_MS = 3 * SPLIT_READ_WAIT_MS;
 static constexpr DWORD FLUSH_RENAME_WAIT_MS = 20 * SPLIT_READ_WAIT_MS;
 static constexpr char ROOT_CHANGED_MESSAGE[] = "Service shutdown: root path changed (renamed or deleted)";
 
-// What the entry itself is, see Event::kind: the attributes of a symlink or a junction are its own, and one that leads
-// to a directory has the directory attribute. The system doesn't tell what a removed entry was.
+// The public event kind uses the directory bit even for symlinks and junctions.
 static PathFilter::Kind reportedKindOf(DWORD attributes) {
   if (attributes == INVALID_FILE_ATTRIBUTES) {
     return PathFilter::Kind::UNKNOWN;
@@ -158,6 +150,10 @@ Watcher::Watcher(std::shared_ptr<EventQueue> queue, const std::wstring &path,
   mFilter(filter),
   mBufferSize(recursive ? RECURSIVE_BUFFER_SIZE : NETWORK_BUFFER_SIZE)
 {
+  if (mFilter && mFilter->respectsGitignore()) {
+    mReadExtendedChanges = reinterpret_cast<decltype(mReadExtendedChanges)>(
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW"));
+  }
   mDirectoryHandle = openDirectory(mPath);
   if (mDirectoryHandle == INVALID_HANDLE_VALUE) {
     setError("Failed to open directory");
@@ -302,12 +298,21 @@ bool Watcher::injectReadFault(DWORD &error) {
 // read on a handle. False, with nothing done, for another error or when the buffer is that small already: the failure
 // has another cause.
 bool Watcher::retryWithNetworkBuffer(DWORD error) {
-  if (error != ERROR_INVALID_PARAMETER || mBufferSize <= NETWORK_BUFFER_SIZE) {
+  if (error != ERROR_INVALID_PARAMETER || mBufferSize <= NETWORK_BUFFER_SIZE || (mReadExtendedChanges && mReads != 0)) {
     return false;
   }
   mBufferSize = NETWORK_BUFFER_SIZE;
   reopenWathedFolder();
   return true;
+}
+
+bool Watcher::useClassicRead(DWORD error) {
+  if (mReads == 0 && mReadExtendedChanges && (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+      (error == ERROR_INVALID_PARAMETER && mBufferSize <= NETWORK_BUFFER_SIZE))) {
+    mReadExtendedChanges = nullptr;
+    return true;
+  }
+  return false;
 }
 
 WatchErrorReason Watcher::readFailureReason(DWORD error) {
@@ -320,7 +325,10 @@ bool Watcher::pollDirectoryChanges() {
     return false;
   }
 
-  const DWORD error = readDirectoryChanges();
+  DWORD error = readDirectoryChanges();
+  if (useClassicRead(error)) {
+    error = readDirectoryChanges();
+  }
   if (retryWithNetworkBuffer(error)) {
     return !hasError();
   }
@@ -357,26 +365,23 @@ DWORD Watcher::readDirectoryChanges() {
     return fault;
   }
 #endif
-  if (!ReadDirectoryChangesW(
-    mDirectoryHandle,
-    mWriteBuffer.data(),
-    static_cast<DWORD>(mWriteBuffer.size()),
-    mRecursive ? TRUE : FALSE,
-    FILE_NOTIFY_CHANGE_FILE_NAME
+  const DWORD filters = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_DIR_NAME
     | FILE_NOTIFY_CHANGE_LAST_WRITE
     // A change of a watched file's attributes alone moves its change time, so it is a modification of the file.
-    | (mRecursive ? 0 : FILE_NOTIFY_CHANGE_ATTRIBUTES),
-    &bytes,                         // num bytes written
-    &mOverlapped,
-    [](DWORD errorCode, DWORD numBytes, LPOVERLAPPED overlapped) {
-      auto watcher = reinterpret_cast<Watcher*>(overlapped->hEvent);
-      watcher->eventCallback(errorCode, numBytes);
-    }))
-  {
-    return GetLastError();
-  }
-  return ERROR_SUCCESS;
+    | (mRecursive ? 0 : FILE_NOTIFY_CHANGE_ATTRIBUTES);
+  const auto complete = [](DWORD errorCode, DWORD numBytes, LPOVERLAPPED overlapped) {
+    auto watcher = reinterpret_cast<Watcher*>(overlapped->hEvent);
+    watcher->eventCallback(errorCode, numBytes);
+  };
+  const auto size = static_cast<DWORD>(mWriteBuffer.size());
+  const BOOL recursive = mRecursive ? TRUE : FALSE;
+  const BOOL queued = mReadExtendedChanges
+    ? mReadExtendedChanges(mDirectoryHandle, mWriteBuffer.data(), size, recursive, filters, &bytes, &mOverlapped,
+        complete, ReadDirectoryNotifyExtendedInformation)
+    : ReadDirectoryChangesW(mDirectoryHandle, mWriteBuffer.data(), size, recursive, filters, &bytes, &mOverlapped,
+        complete);
+  return queued ? ERROR_SUCCESS : GetLastError();
 }
 
 HANDLE Watcher::openDirectory(const std::wstring &path) {
@@ -492,6 +497,8 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
       setError("Buffer filled up and service needs a restart", WatchErrorReason::EVENTS_LOST);
     } else if (retryWithNetworkBuffer(errorCode)) {
       // Read again.
+    } else if (useClassicRead(errorCode)) {
+      reopenWathedFolder();
     } else if (errorCode == ERROR_ACCESS_DENIED) {
       // Access denied can happen when we try to delete the watched folder
       // In Windows Server 2019 and older the folder is not removed until folder handler is released
@@ -505,8 +512,8 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
 
   mAbortedReads = 0;
   std::swap(mWriteBuffer, mReadBuffer);
-  pollDirectoryChanges();
   ++mReads;
+  pollDirectoryChanges();
   // Not under a path that leads elsewhere now: the run ends with the error, and the batch with it.
   checkWatchedPath();
   if (hasError()) {
@@ -516,7 +523,7 @@ void Watcher::eventCallback(DWORD errorCode, DWORD numBytes) {
     mRenameDeadline = NO_DEADLINE;
     return;
   }
-  handleEvents();
+  handleEvents(mReadExtendedChanges != nullptr);
 }
 
 static bool isSeparator(wchar_t character) {
@@ -559,53 +566,71 @@ bool Watcher::matchesExcludedPath(const std::wstring &path) const {
   return false;
 }
 
-void Watcher::handleEvents() {
+void Watcher::handleEvents(bool extended) {
   forgetOldScans();
   if (!mRecursive) mQueue->holdEvents();
   BYTE *base = mReadBuffer.data();
   while (true) {
-    PFILE_NOTIFY_INFORMATION info = (PFILE_NOTIFY_INFORMATION)base;
-    std::wstring fileName = getWStringFileName(info->FileName, info->FileNameLength);
+    const auto *info = reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(base);
+    FILE_NOTIFY_EXTENDED_INFORMATION extendedInfo;
+    constexpr auto extendedNameOffset = offsetof(FILE_NOTIFY_EXTENDED_INFORMATION, FileName);
+    if (extended) {
+      // The records need only DWORD alignment, but the SDK struct contains 64-bit fields.
+      std::memcpy(&extendedInfo, base, extendedNameOffset);
+    }
+    const DWORD action = extended ? extendedInfo.Action : info->Action;
+    const DWORD nameLength = extended ? extendedInfo.FileNameLength : info->FileNameLength;
+    const auto *name = extended ? reinterpret_cast<const wchar_t *>(base + extendedNameOffset) : info->FileName;
+    const std::wstring fileName(name, nameLength / sizeof(wchar_t));
+    const auto entryKind = extended
+      ? filterpaths::entryKindFromAttributes(extendedInfo.FileAttributes, extendedInfo.ReparsePointTag)
+      : PathFilter::Kind::UNKNOWN;
 
     const auto pendingSeparator = mPendingOldName.rfind(L'\\');
-    if (info->Action == FILE_ACTION_MODIFIED && pendingSeparator == fileName.size() &&
+    if (action == FILE_ACTION_MODIFIED && pendingSeparator == fileName.size() &&
         mPendingOldName.compare(0, pendingSeparator, fileName) == 0) {
       // ReFS can report a parent modification between the old names of two consecutive case-only renames.
       ++mPendingParentModifications;
-    } else if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && !mPendingOldName.empty() &&
+    } else if (action == FILE_ACTION_RENAMED_NEW_NAME && !mPendingOldName.empty() &&
                mPendingParentModifications == 0) {
-      handleRename(mPendingOldName, fileName);
+      handleRename(mPendingOldName, fileName,
+        mPendingOldEntryKind != PathFilter::Kind::UNKNOWN ? mPendingOldEntryKind : entryKind);
       mPendingOldName.clear();
       mRenameDeadline = NO_DEADLINE;
     } else {
-      flushPendingRename(true, info->Action == FILE_ACTION_RENAMED_OLD_NAME ? &fileName : nullptr);
-      switch (info->Action) {
+      flushPendingRename(true, action == FILE_ACTION_RENAMED_OLD_NAME ? &fileName : nullptr);
+      switch (action) {
       case FILE_ACTION_RENAMED_OLD_NAME:
         // Its new name follows, in this read or, when the old one ended it, at the start of the next one.
         mPendingOldName = fileName;
+        mPendingOldEntryKind = entryKind;
         break;
       case FILE_ACTION_ADDED:
         if (!consumeScanned(fileName)) {
-          handleArrival(fileName);
+          // NTFS can report directory creation before assigning the symlink's reparse tag.
+          const bool untaggedDirectory = extended && entryKind == PathFilter::Kind::DIRECTORY &&
+            !(extendedInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+          handleArrival(fileName, entryKind, untaggedDirectory ? extendedInfo.FileId.QuadPart : 0);
         }
         break;
       case FILE_ACTION_RENAMED_NEW_NAME:
         forgetScanned(fileName);
-        handleArrival(fileName);
+        handleArrival(fileName, entryKind);
         break;
       case FILE_ACTION_REMOVED:
-        handleRemoval(fileName);
+        handleRemoval(fileName, PathFilter::Kind::UNKNOWN, PathFilter::Kind::UNKNOWN, entryKind);
         break;
       case FILE_ACTION_MODIFIED:
       default:
-        handleModification(fileName);
+        handleModification(fileName, entryKind);
       };
     }
 
-    if (info->NextEntryOffset == 0) {
+    const DWORD next = extended ? extendedInfo.NextEntryOffset : info->NextEntryOffset;
+    if (next == 0) {
       break;
     }
-    base += info->NextEntryOffset;
+    base += next;
   }
   const ULONGLONG now = GetTickCount64();
   if (!mPendingOldName.empty() && mRenameDeadline == NO_DEADLINE) {
@@ -657,6 +682,13 @@ static EntryInfo entryInfo(const std::wstring &path) {
   return entryInfo(data);
 }
 
+static PathFilter::EntryKindHint entryKindHint(const EntryInfo &info, bool classic, bool fromDestination = false) {
+  const auto kind = filterpaths::entryKindFromAttributes(info.attributes, info.reparseTag);
+  const bool remember = classic && (info.attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+    info.reparseTag == IO_REPARSE_TAG_SYMLINK;
+  return {kind, fromDestination, remember};
+}
+
 static bool isLink(const EntryInfo &info) {
   return (info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(info.reparseTag);
 }
@@ -676,7 +708,27 @@ static bool holdsWatchedEntries(const EntryInfo &info) {
     !(info.attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
 }
 
-void Watcher::handleArrival(const std::wstring &fileName) {
+bool Watcher::isDirectorySymlinkById(LONGLONG fileId) {
+  FILE_ID_DESCRIPTOR descriptor{};
+  descriptor.dwSize = sizeof(descriptor);
+  descriptor.Type = FileIdType;
+  descriptor.FileId.QuadPart = fileId;
+  HANDLE entry;
+  {
+    std::lock_guard<std::mutex> lock(mHandleMutex);
+    entry = OpenFileById(mDirectoryHandle, &descriptor, FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+  }
+  if (entry == INVALID_HANDLE_VALUE) return false;
+  FILE_ATTRIBUTE_TAG_INFO info;
+  const bool read = GetFileInformationByHandleEx(entry, FileAttributeTagInfo, &info, sizeof(info));
+  CloseHandle(entry);
+  return read && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && info.ReparseTag == IO_REPARSE_TAG_SYMLINK;
+}
+
+void Watcher::handleArrival(const std::wstring &fileName, PathFilter::EntryKindHint entryKind,
+  LONGLONG untaggedDirectoryId) {
   if (isExcluded(fileName)) {
     noteExcludedRules(fileName, true);
     refreshExcludedLink(fileName);
@@ -684,8 +736,13 @@ void Watcher::handleArrival(const std::wstring &fileName) {
   }
 
   const EntryInfo info = entryInfo(joinPath(mPath, fileName));
+  if (entryKind.kind == PathFilter::Kind::UNKNOWN && mFilter && mFilter->respectsGitignore()) {
+    entryKind = entryKindHint(info, mReadExtendedChanges == nullptr);
+  } else if (untaggedDirectoryId != 0 && isDirectorySymlinkById(untaggedDirectoryId)) {
+    entryKind = PathFilter::Kind::FILE;
+  }
   mQueue->enqueue(CREATED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", kindOf(info),
-    reportedKindOf(info.attributes));
+    reportedKindOf(info.attributes), entryKind);
   // The system reports a directory moved in, not what it holds: report that too, as on Linux. A copy has the creation
   // of each entry reported as well, which the scanned entries keep from being reported twice. A watch of the
   // directory's own entries has nothing below them to report.
@@ -738,7 +795,7 @@ void Watcher::reportContents(const std::wstring &directory) {
       }
       mScannedEntries[scannedKey(entry)] = mReads;
       mQueue->enqueue(CREATED, getUTF8Directory(entry), getUTF8FileName(entry), "", "", kindOf(info),
-        reportedKindOf(info.attributes));
+        reportedKindOf(info.attributes), entryKindHint(info, mReadExtendedChanges == nullptr));
       if (holdsWatchedEntries(info)) {
         directories.push_back(entry);
       }
@@ -791,26 +848,29 @@ void Watcher::forgetOldScans() {
   }
 }
 
-void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind filterKind, PathFilter::Kind kind) {
+void Watcher::handleRemoval(const std::wstring &fileName, PathFilter::Kind filterKind, PathFilter::Kind kind,
+  PathFilter::EntryKindHint entryKind) {
   forgetScanned(fileName);
   if (isExcluded(fileName)) {
     noteExcludedRules(fileName, true);
     refreshExcludedLink(fileName);
   } else {
-    mQueue->enqueue(DELETED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", filterKind, kind);
+    mQueue->enqueue(DELETED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "", filterKind, kind, entryKind);
   }
 }
 
-void Watcher::handleModification(const std::wstring &fileName) {
+void Watcher::handleModification(const std::wstring &fileName, PathFilter::EntryKindHint entryKind) {
   if (isExcluded(fileName)) {
     noteExcludedRules(fileName, false);
   } else {
+    entryKind.preserveSeenOnModification = mReadExtendedChanges == nullptr;
     mQueue->enqueue(MODIFIED, getUTF8Directory(fileName), getUTF8FileName(fileName), "", "",
-      PathFilter::Kind::UNKNOWN, reportedKindOf(GetFileAttributesW(joinPath(mPath, fileName).c_str())));
+      PathFilter::Kind::UNKNOWN, reportedKindOf(GetFileAttributesW(joinPath(mPath, fileName).c_str())), entryKind);
   }
 }
 
-void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &newFileName) {
+void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &newFileName,
+  PathFilter::EntryKindHint entryKind) {
   forgetScanned(oldFileName);
   forgetScanned(newFileName);
   const bool oldExcluded = isExcluded(oldFileName);
@@ -818,20 +878,24 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
   if (oldExcluded) {
     noteExcludedRules(oldFileName, true);
     refreshExcludedLink(oldFileName);
-    handleArrival(newFileName);
-  } else if (newExcluded) {
+    handleArrival(newFileName, entryKind);
+    return;
+  }
+
+  const EntryInfo info = entryInfo(joinPath(mPath, newFileName));
+  if (entryKind.kind == PathFilter::Kind::UNKNOWN && mFilter && mFilter->respectsGitignore()) {
+    entryKind = entryKindHint(info, mReadExtendedChanges == nullptr, true);
+  }
+  if (newExcluded) {
     noteExcludedRules(newFileName, true);
     refreshExcludedLink(newFileName);
-    // Moved, not removed: what arrived can still be looked up, as when the filter turns a rename into a removal.
-    const EntryInfo info = entryInfo(joinPath(mPath, newFileName));
     const auto filterKind = mFilter && mFilter->isActive() && isLink(info)
       ? PathFilter::kindOf(getUTF8Directory(newFileName), getUTF8FileName(newFileName))
       : kindOf(info);
-    handleRemoval(oldFileName, filterKind, reportedKindOf(info.attributes));
+    handleRemoval(oldFileName, filterKind, reportedKindOf(info.attributes), entryKind);
   } else {
     // The listener never saw what a directory held under an excluded or ignored name, whatever the queue makes of
     // the rename. The queue is told it is a directory, so that it judges the old name as such too.
-    const EntryInfo info = entryInfo(joinPath(mPath, newFileName));
     const bool isDirectory = kindOf(info) == PathFilter::Kind::DIRECTORY;
     const bool fromIgnoredDirectory = mRecursive && holdsWatchedEntries(info) && isIgnoredDirectory(oldFileName);
     mQueue->enqueue(
@@ -841,7 +905,8 @@ void Watcher::handleRename(const std::wstring &oldFileName, const std::wstring &
       getUTF8Directory(newFileName),
       getUTF8FileName(newFileName),
       isDirectory ? PathFilter::Kind::DIRECTORY : PathFilter::Kind::UNKNOWN,
-      reportedKindOf(info.attributes)
+      reportedKindOf(info.attributes),
+      entryKind
     );
     if (fromIgnoredDirectory) {
       reportContents(newFileName);
@@ -899,9 +964,9 @@ void Watcher::flushPendingRename(bool recoverCaseChange, const std::wstring *nex
     }
   }
   if (newName.empty()) {
-    handleRemoval(oldName);
+    handleRemoval(oldName, PathFilter::Kind::UNKNOWN, PathFilter::Kind::UNKNOWN, mPendingOldEntryKind);
   } else {
-    handleRename(oldName, newName);
+    handleRename(oldName, newName, mPendingOldEntryKind);
   }
 
   if (mPendingParentModifications != 0) {

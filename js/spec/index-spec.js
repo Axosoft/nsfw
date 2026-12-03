@@ -2295,6 +2295,7 @@ describe('Node Sentinel File Watcher', function() {
         }, {
           debounceMS: DEBOUNCE,
           maxQueuedEvents: 20,
+          excludedPatterns: ['*.txt', `!${'*'.repeat(1025)}after-4.txt`],
           errorCallback(error) {
             errors.push(error);
             restarted = watch.start();
@@ -2306,10 +2307,11 @@ describe('Node Sentinel File Watcher', function() {
           await waitUntil(() => restarted !== undefined, { message: 'No overflow error' });
           await restarted;
           events.length = 0;
-          for (let i = 0; i < 5; i++) {
+          for (let i = 0; i < 4; i++) {
             await fsp.writeFile(path.join(inPath, `after-${i}.file`), 'After');
           }
-          await waitForEvent(events, event => event.file === 'after-4.file', 'after-4.file');
+          await fsp.writeFile(path.join(inPath, 'after-4.txt'), 'After');
+          await waitForEvent(events, event => event.file === 'after-4.txt', 'after-4.txt');
           assert.deepStrictEqual(errors.map(error => error.message), [QUEUE_OVERFLOW]);
           assert.ok(!events.some(event => event.file?.startsWith('burst-')), 'A batch of the stopped run came');
         } finally {
@@ -5075,6 +5077,56 @@ describe('Node Sentinel File Watcher', function() {
         }, inPath, options);
       });
 
+      it('honors escaped UTF-8 literal protections at and beyond 1024 pattern bytes', async function() {
+        const component = '['.repeat(121) + '漢';
+        const parent = Array(4).fill(component).join('/');
+        const escapedParent = parent.replaceAll('[', '\\[');
+        const directory = path.join(inPath, parent);
+        await mkdirp(directory);
+
+        const names = [1024, 1025].map(bytes => {
+          const suffix = '.txt';
+          return 'a'.repeat(bytes - Buffer.byteLength(escapedParent + '/' + suffix)) + suffix;
+        });
+        const protections = names.map(name => `!/${escapedParent}/${name}`);
+        assert.deepStrictEqual(protections.map(rule => Buffer.byteLength(rule.slice(2))), [1024, 1025]);
+        const options = { excludedPatterns: ['*.txt', ...protections] };
+        await withWatchers(inPath, [], async ({ actual, excluded }) => {
+          for (const name of names) await expectReported(actual, directory, name);
+          const hidden = path.join(directory, 'other.txt');
+          await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+        }, inPath, options);
+      });
+
+      it('honors Git ignore negations at and beyond 1024 pattern bytes on start', async function() {
+        const hiddenName = 'still-hidden.txt';
+        const names = ['boundary.txt', 'visible.txt', hiddenName];
+        const protections = names.map((name, i) => `!${'*'.repeat(1024 + i - name.length)}${name.toUpperCase()}`);
+        await makeRepository(['*.txt', ...protections, hiddenName].join('\n'));
+        await withWatchers(inPath, [], async ({ actual, excluded }) => {
+          await expectReported(actual, inPath, 'boundary.txt');
+          await expectReported(actual, inPath, 'visible.txt');
+          const hidden = path.join(inPath, hiddenName);
+          await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+        }, inPath, { ...localGitignore, gitignoreConfig: { ...localGitignore.gitignoreConfig, ignoreCase: true } });
+      });
+
+      it('keeps coverage when wildcard matching reaches the recursion limit', async function() {
+        const component = '漢'.repeat(84);
+        const directory = path.join(inPath, component, component);
+        await mkdirp(directory);
+        const segment = '*?'.repeat(Buffer.byteLength(component));
+        const pattern = `/${segment}/${segment}/${'*?'.repeat(12)}.txt`;
+        const name = '漢'.repeat(4);
+        await withWatchers(inPath, [], async ({ watch, actual, excluded }) => {
+          await expectReported(actual, directory, `${name}.txt`);
+          await watch.updateExcludedPatterns(['*.log', `!${pattern}`, 'still-hidden.log']);
+          await expectReported(actual, directory, `${name}.log`);
+          const hidden = path.join(directory, 'still-hidden.log');
+          await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+        }, inPath, { excludedPatterns: [pattern] });
+      });
+
       it('reports a rename across the boundary of a pattern as a creation or a removal', async function() {
         const included = path.join(inPath, 'renamed.file');
         const ignored = path.join(inPath, 'renamed.tmp');
@@ -5623,6 +5675,31 @@ describe('Node Sentinel File Watcher', function() {
           excludedPatterns: ['/.git'],
           gitignoreConfig: { infoExcludePath: infoExclude, excludesFilePath: globalExclude }
         });
+      });
+
+      it('restores descendants on reload with a Git ignore negation beyond 1024 pattern bytes', async function() {
+        await makeRepository('');
+        const globalExclude = path.join(workDir, 'global.exclude');
+        const kept = path.join(inPath, 'kept-pruned', 'deep');
+        const other = path.join(inPath, 'other-pruned', 'deep');
+        const directoryExclusion = '*-pruned/\n';
+        await fsp.writeFile(globalExclude, directoryExclusion);
+        await Promise.all([mkdirp(kept), mkdirp(other)]);
+
+        await withWatchers(inPath, [], async ({ watch, actual, excluded }) => {
+          const before = path.join(kept, 'before.file');
+          await excluded(before, nsfw.actions.CREATED, () => fsp.writeFile(before, 'Hidden'));
+          await replaceIgnoreFile(globalExclude, directoryExclusion + `!${'*'.repeat(1025)}kept-pruned/\n`);
+          await watch.reloadGitignore();
+          await expectReported(actual, kept, 'after-reload.file');
+          const hidden = path.join(other, 'still-hidden.file');
+          await excluded(hidden, nsfw.actions.CREATED, () => fsp.writeFile(hidden, 'Hidden'));
+
+          await replaceIgnoreFile(globalExclude, directoryExclusion);
+          await watch.reloadGitignore();
+          const after = path.join(kept, 'after-removal.file');
+          await excluded(after, nsfw.actions.CREATED, () => fsp.writeFile(after, 'Hidden'));
+        }, inPath, { respectGitignore: true, gitignoreConfig: { excludesFilePath: globalExclude } });
       });
 
       it('rejects a failed Git ignore read and keeps its last known rules', { skip: process.platform === 'win32' },

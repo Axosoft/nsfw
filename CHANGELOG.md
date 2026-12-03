@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.4.2
+
+### Fixed
+- On Linux, keep watching a replacement directory after it is atomically exchanged with a directory
+  outside the watched root (#318).
+- Preserve event coverage for long Git ignore and explicit exclusion patterns, including negations
+  that re-include paths under earlier rules (#319).
+
 ## 3.4.1
 
 ### Fixed

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `nsfw.ActionType` and `nsfw.EntryKind` exist at runtime, as regular enums: the values of `nsfw.actions` and
+  `nsfw.kinds`, mapped back to their names too (`nsfw.ActionType[3]` is `'RENAMED'`). TypeScript code reading them as
+  values compiles to a property read rather than the number it used to inline, so it needs this version at runtime,
+  and mocks of nsfw need them; `nsfw.actions` and `nsfw.kinds` work with earlier versions too.
+
+### Fixed
+- `nsfw.actions` and `nsfw.kinds` can be read in TypeScript type-checked with `isolatedModules`, as projects built
+  with esbuild, SWC or Babel are, or, before TypeScript 5.6, `verbatimModuleSyntax`. They were typed through the const
+  enums `ActionType` and `EntryKind`, which TypeScript rejects reading from declaration files there (TS2748), so
+  `event.action === nsfw.actions.RENAMED` didn't compile (#323).
+
 ## 3.4.2
 
 ### Fixed

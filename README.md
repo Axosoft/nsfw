@@ -356,6 +356,9 @@ nsfw.kinds = {
   UNKNOWN: 2
 };
 ```
+`nsfw.ActionType` and `nsfw.EntryKind` hold the same values, as the TypeScript enums that type `action` and `kind`.
+As enums, they also map each value back to its name: `nsfw.ActionType[3]` is `'RENAMED'`.
+
 `kind` describes the entry itself, not what a symlink leads to: on Linux and macOS a symlink is `FILE`, whatever it
 leads to (it is removed as a file, though the watcher follows one to a directory); on Windows a symlink or a junction
 to a directory is `DIRECTORY`, as Windows tells it. `FILE` stands for anything that isn't a directory: a regular file,

@@ -1,5 +1,6 @@
 // Compiled with `tsc --noEmit` against the published declarations, so a change to the public types that breaks this
-// usage fails the build.
+// usage fails the build. With `isolatedModules`, as projects built with esbuild, SWC or Babel are type-checked:
+// TypeScript rejects reading a const enum from declarations there (TS2748), so the enums must not be const (#323).
 import nsfw = require('nsfw');
 
 async function watch(): Promise<void> {
@@ -86,6 +87,20 @@ async function watch(): Promise<void> {
   const renamedAction: nsfw.ActionType.RENAMED = nsfw.actions.RENAMED;
   void [generic, renamedAction];
 
+  // A value read from `actions` or `kinds` widens to its enum, so the variable can take the other members.
+  let lastAction = nsfw.actions.CREATED;
+  lastAction = nsfw.ActionType.DELETED;
+  let lastKind = nsfw.kinds.FILE;
+  lastKind = nsfw.kinds.DIRECTORY;
+  const { CREATED, RENAMED } = nsfw.actions;
+  const seen = [CREATED];
+  seen.push(RENAMED);
+  // Unlike the enums, `actions` and `kinds` don't map values back to names.
+  const everyAction: nsfw.ActionType[] = Object.values(nsfw.actions);
+  const everyKind: nsfw.EntryKind[] = Object.values(nsfw.kinds);
+  const actionName: string = nsfw.ActionType[nsfw.actions.RENAMED];
+  void [lastAction, lastKind, seen, everyAction, everyKind, actionName];
+
   // @ts-expect-error The watched path is a string.
   await nsfw(1, () => {});
   // @ts-expect-error The event callback is required.
@@ -104,6 +119,11 @@ async function watch(): Promise<void> {
   nsfw.actions.CREATED = nsfw.ActionType.DELETED;
   // @ts-expect-error `kinds` is read-only.
   nsfw.kinds.FILE = nsfw.EntryKind.DIRECTORY;
+  // @ts-expect-error `actions` has no reverse mapping.
+  void nsfw.actions[nsfw.ActionType.RENAMED];
+  // @ts-expect-error Each member of `actions` keeps its own type.
+  const created: nsfw.ActionType.CREATED = nsfw.actions.RENAMED;
+  void created;
   // @ts-expect-error Every event tells its kind.
   const unkinded: nsfw.DeletedFileEvent = { action: nsfw.actions.DELETED, directory: '/', file: 'a' };
   void unkinded;

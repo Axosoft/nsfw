@@ -812,14 +812,36 @@ function nsfw(watchPath: string, eventCallback: (events: Array<nsfw.FileChangeEv
 // The namespace carries the public types; `export =` needs it merged with the function.
 // eslint-disable-next-line @typescript-eslint/no-namespace
 namespace nsfw {
-  export const actions: typeof ActionType = {
+  // Regular enums, not const enums: a consumer compiled with `isolatedModules` can't read a const enum declared in
+  // another package, so `actions.RENAMED`, typed through it, wouldn't compile there (#323). Declared before `actions`
+  // and `kinds`, which copy their members.
+  export enum ActionType {
+    CREATED = 0,
+    DELETED = 1,
+    MODIFIED = 2,
+    RENAMED = 3
+  }
+
+  /**
+   * What the entry of an event is: the entry itself, not what a symlink leads to. A symlink is a `FILE`, except on
+   * Windows, where a symlink or a junction to a directory is a `DIRECTORY`. `FILE` stands for anything that isn't a
+   * directory. `UNKNOWN` when the system can't tell, see the README.
+   */
+  export enum EntryKind {
+    FILE = 0,
+    DIRECTORY = 1,
+    UNKNOWN = 2
+  }
+
+  // Picked, so the types don't claim the reverse mapping (`actions[3]`) the enums have and these objects don't.
+  export const actions: Pick<typeof ActionType, keyof typeof ActionType> = {
     CREATED: ActionType.CREATED,
     DELETED: ActionType.DELETED,
     MODIFIED: ActionType.MODIFIED,
     RENAMED: ActionType.RENAMED
   };
 
-  export const kinds: typeof EntryKind = {
+  export const kinds: Pick<typeof EntryKind, keyof typeof EntryKind> = {
     FILE: EntryKind.FILE,
     DIRECTORY: EntryKind.DIRECTORY,
     UNKNOWN: EntryKind.UNKNOWN
@@ -859,24 +881,6 @@ namespace nsfw {
      * Read newly included paths after this resolves to account for changes made while they were excluded.
      */
     reloadGitignore: () => Promise<void>;
-  }
-
-  export const enum ActionType {
-    CREATED = 0,
-    DELETED = 1,
-    MODIFIED = 2,
-    RENAMED = 3
-  }
-
-  /**
-   * What the entry of an event is: the entry itself, not what a symlink leads to. A symlink is a `FILE`, except on
-   * Windows, where a symlink or a junction to a directory is a `DIRECTORY`. `FILE` stands for anything that isn't a
-   * directory. `UNKNOWN` when the system can't tell, see the README.
-   */
-  export const enum EntryKind {
-    FILE = 0,
-    DIRECTORY = 1,
-    UNKNOWN = 2
   }
 
   export type CreatedFileEvent = GenericFileEvent<ActionType.CREATED>;

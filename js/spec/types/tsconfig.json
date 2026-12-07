@@ -4,6 +4,7 @@
     "types": [],
     "noEmit": true,
     "declaration": false,
+    "isolatedModules": true,
     "rootDir": ".",
     "paths": { "nsfw": ["../../.."] }
   },

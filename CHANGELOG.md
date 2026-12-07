@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.5.0
 
 ### Added
 - `nsfw.ActionType` and `nsfw.EntryKind` exist at runtime, as regular enums: the values of `nsfw.actions` and

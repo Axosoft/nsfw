@@ -2,8 +2,9 @@ const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-// NSFW_TEST_SUITE=slow|normal runs one suite, so CI can run them in parallel jobs; unset runs both. slow-1, slow-2 and
-// slow-3 split the slow suite into parts that take about as long, so CI can run those in parallel too.
+// NSFW_TEST_SUITE=slow|normal runs one suite, so CI can run them in parallel jobs; unset runs both. On Windows, slow
+// runs the faults suite. slow-1, slow-2 and slow-3 split the slow suite into parts that take about as long, so CI can
+// run those in parallel too.
 const suite = process.env.NSFW_TEST_SUITE || 'all';
 const slowParts = [
   ['js/spec/slow/restoration-spec.js'],
@@ -46,8 +47,9 @@ try {
     exec(`${nodeTest} ${testBuild.files.join(' ')}`);
   }
 } finally {
-  // Not left with the test build's hooks. On Windows the install built the addon already.
-  if (!prebuilt && (runsSlow || process.platform !== 'win32')) {
+  // Not left with the test build's hooks. On Windows the install built the addon already. A CI job that runs no
+  // normal suite throws the checkout away, so it skips the build.
+  if (!prebuilt && (runsSlow || process.platform !== 'win32') && (runsNormal || !process.env.CI)) {
     exec('node-gyp rebuild');
   }
 }

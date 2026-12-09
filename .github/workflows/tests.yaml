@@ -9,8 +9,10 @@ on:
 
 name: Run Tests
 
+# actions: read lets the test jobs list the run's artifacts, to wait for the package.
 permissions:
   contents: read
+  actions: read
 
 # A new push to a PR supersedes the previous run; main/release runs always finish.
 concurrency:
@@ -19,9 +21,203 @@ concurrency:
 
 jobs:
 
-  # Builds the binary for every supported platform: the other jobs test those binaries, as published.
-  prebuild:
-    uses: ./.github/workflows/prebuild.yaml
+  # Builds the Node-API binary for every supported platform with prebuildify, then packs them with the rest of the
+  # package. Node-API's ABI doesn't change between Node versions, so each platform gets a single binary, built against
+  # Node 22, the oldest supported. The test jobs test these binaries, as published: each waits only for the build of
+  # its own platform, and for the package just before installing it, so a slow build elsewhere, such as FreeBSD's in a
+  # VM, doesn't hold them up. release.yaml publishes the package packed here.
+  #
+  # Each libc is built in its own image: manylinux_2_28 links against glibc 2.28 (its gcc-toolset links the newer
+  # libstdc++ symbols statically), and Alpine against musl. Both run through docker instead of as job containers
+  # because the runner can't run JavaScript actions in an Alpine container on arm64.
+  prebuild-linux:
+    name: "Prebuild (linux-${{ matrix.arch }}, ${{ matrix.libc }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+        libc: [glibc, musl]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # Without the install script, which would build the addon for the runner.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # The manylinux image has no Node, so it runs the runner's: the official Linux binaries need glibc 2.28 too.
+      - name: Build
+        env:
+          IMAGE: ${{ matrix.libc == 'musl' && 'node:22-alpine' || format('quay.io/pypa/manylinux_2_28_{0}', matrix.arch == 'arm64' && 'aarch64' || 'x86_64') }}
+          SETUP: ${{ matrix.libc == 'musl' && 'apk add --no-cache build-base python3' || 'export PATH=/opt/node/bin:$PATH' }}
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w -v "$(dirname "$(dirname "$(command -v node)")"):/opt/node:ro" "$IMAGE" \
+            sh -euc "$SETUP && node node_modules/prebuildify/bin.js --napi --strip --tag-libc"
+
+      - name: Check the binary
+        env:
+          BINARY: prebuilds/linux-${{ matrix.arch }}/nsfw.${{ matrix.libc }}.node
+        run: |
+          file "$BINARY"
+          if [ '${{ matrix.libc }}' = glibc ]; then
+            newest=$(objdump -T "$BINARY" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
+            echo "newest glibc symbol: $newest"
+            test "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -n 1)" = GLIBC_2.28
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilds-linux-${{ matrix.arch }}-${{ matrix.libc }}
+          path: prebuilds/
+          if-no-files-found: error
+
+  # The arm64 runner builds both: clang cross-compiles to x64.
+  prebuild-darwin:
+    name: "Prebuild (darwin-${{ matrix.arch }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build
+        run: pnpm exec prebuildify --napi --strip --arch ${{ matrix.arch }}
+
+      # binding.gyp sets the oldest macOS the binary loads on.
+      - name: Check the binary
+        env:
+          BINARY: prebuilds/darwin-${{ matrix.arch }}/nsfw.node
+        run: |
+          file "$BINARY"
+          test "$(lipo -archs "$BINARY")" = '${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}'
+          minos=$(otool -l "$BINARY" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+          echo "minimum macOS: $minos"
+          test "$minos" = 11.0
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilds-darwin-${{ matrix.arch }}
+          path: prebuilds/
+          if-no-files-found: error
+
+  prebuild-windows:
+    name: "Prebuild (win32-${{ matrix.arch }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build
+        run: pnpm exec prebuildify --napi --strip
+
+      - name: Check the binary
+        shell: bash
+        run: test -f prebuilds/win32-${{ matrix.arch }}/nsfw.node
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilds-win32-${{ matrix.arch }}
+          path: prebuilds/
+          if-no-files-found: error
+
+  prebuild-freebsd:
+    name: "Prebuild (freebsd-x64)"
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build on FreeBSD 14.5
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: '14.5'
+          arch: x86_64
+          sync: scp
+          prepare: pkg install -y node22 npm-node22 gmake python3 gcc14
+          run: |
+            freebsd-version
+            npm install --global "$(node -p 'require("./package.json").packageManager')"
+            pnpm install --frozen-lockfile --ignore-scripts
+            # FreeBSD 15.1 ships an older libc++ than 14.5. Link libstdc++ into the addon to avoid that ABI dependency.
+            CC=gcc14 CXX=g++14 LDFLAGS="-static-libstdc++ -Wl,--exclude-libs,libstdc++.a" \
+              pnpm exec prebuildify --napi --target "$(node -p 'process.versions.node')"
+            strip --strip-all prebuilds/freebsd-x64/nsfw.node
+            file prebuilds/freebsd-x64/nsfw.node
+            rm -r build node_modules
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilds-freebsd-x64
+          path: prebuilds/
+          if-no-files-found: error
+
+  pack:
+    name: "Pack"
+    needs: [prebuild-linux, prebuild-darwin, prebuild-windows, prebuild-freebsd]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: prebuilds-*
+          path: prebuilds
+          merge-multiple: true
+
+      # npm pack runs prepare, which compiles js/dist.
+      - name: Pack
+        shell: bash
+        run: |
+          npm pack
+          node js/scripts/check-package.js nsfw-*.tgz | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: nsfw-*.tgz
+          if-no-files-found: error
 
   # The slow suite builds its own binary, with the NSFW_TEST_SLOW define, so it doesn't wait for prebuild. It is split
   # in three since it takes longest, and runs on ubuntu:latest only: a container shares the runner's kernel, and so
@@ -58,29 +254,28 @@ jobs:
       # Installs the pnpm version pinned by packageManager in package.json.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
+      # Without the install script: the test script builds the binary it needs.
       - name: Run tests
         env:
           NSFW_TEST_SUITE: ${{ matrix.suite }}
         run: |
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --ignore-scripts
           pnpm test
 
   # The normal suite runs against the prebuilt binary, without a toolchain installed. The addon is built on
   # Node-API, whose ABI doesn't change between Node versions, so only x64 runs it on every supported Node; the rest
-  # run the active LTS. The ubuntu:24.04 job removes the binaries for its platform instead, so the install script
-  # builds one from source, as on a platform without a prebuilt binary.
+  # run the active LTS.
   linux-tests:
-    name: "Linux Tests (normal, ${{ matrix.container }}, ${{ matrix.arch }}, Node ${{ matrix.node }}, ${{ matrix.binary }})"
-    needs: prebuild
+    name: "Linux Tests (normal, ${{ matrix.container }}, ${{ matrix.arch }}, Node ${{ matrix.node }}, prebuilt)"
+    needs: prebuild-linux
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { container: "ubuntu:latest", arch: x64, node: 22, binary: prebuilt }
-          - { container: "ubuntu:latest", arch: x64, node: 24, binary: prebuilt }
-          - { container: "ubuntu:latest", arch: x64, node: 26, binary: prebuilt }
-          - { container: "ubuntu:latest", arch: arm64, node: 26, binary: prebuilt }
-          - { container: "ubuntu:24.04", arch: x64, node: 26, binary: source }
+          - { container: "ubuntu:latest", arch: x64, node: 22 }
+          - { container: "ubuntu:latest", arch: x64, node: 24 }
+          - { container: "ubuntu:latest", arch: x64, node: 26 }
+          - { container: "ubuntu:latest", arch: arm64, node: 26 }
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 30
     container:
@@ -90,26 +285,16 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: prebuilds-*
+          pattern: prebuilds-linux-*
           path: prebuilds
           merge-multiple: true
-
-      # The package prebuild.yaml packed, which release.yaml publishes.
-      - uses: actions/download-artifact@v8
-        with:
-          name: package
-          path: package
-
-      - name: Remove the prebuilt binaries for this platform
-        if: ${{ matrix.binary == 'source' }}
-        run: rm -r prebuilds/linux-${{ matrix.arch }}
 
       # Runs before setup-node: the Node 26+ binaries link libatomic, which the bare Ubuntu image doesn't ship.
       - name: Install dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          apt-get update && apt-get install -y git libatomic1 ${{ matrix.binary == 'source' && 'build-essential python3' || '' }}
+          apt-get update && apt-get install -y git libatomic1
 
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
@@ -123,24 +308,84 @@ jobs:
         id: tests
         env:
           NSFW_TEST_SUITE: normal
-          NSFW_TEST_PREBUILT: ${{ matrix.binary == 'prebuilt' && '1' || '' }}
+          NSFW_TEST_PREBUILT: 1
         run: |
           pnpm install --frozen-lockfile
           pnpm test
 
+      # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
+      # has usually finished by the time the tests have.
+      - name: Wait for the package
+        id: package
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js package Pack
+
+      - uses: actions/download-artifact@v8
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: package
+          path: package
+
       # Installs the package to publish into an empty project without a lockfile, as `npm install nsfw` does, so
       # dependency ranges resolve to their newest versions instead of the ones pnpm-lock.yaml pins above. Runs even
-      # when the tests failed, so both results show. Without a prebuilt binary for the platform, it packs the
-      # repository instead, whose prebuilds/ lacks it.
+      # when the tests failed, so both results show.
+      - name: Install the packed package and watch a directory
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz
+
+  # The normal suite against the binary the install script builds from source, as on a platform without a prebuilt
+  # one. It uses no prebuilt binary, so it doesn't wait for prebuild; the fresh install packs the repository, whose
+  # prebuilds/ is empty, so the install script builds there too.
+  linux-source-tests:
+    name: "Linux Tests (normal, ${{ matrix.container }}, ${{ matrix.arch }}, Node ${{ matrix.node }}, source)"
+    strategy:
+      fail-fast: false
+      matrix:
+        container: ["ubuntu:24.04"]
+        arch: [x64]
+        node: [26]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    container:
+      image: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Runs before setup-node: the Node 26+ binaries link libatomic, which the bare Ubuntu image doesn't ship.
+      - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update && apt-get install -y git libatomic1 build-essential python3
+
+      - name: Use Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Run tests
+        id: tests
+        env:
+          NSFW_TEST_SUITE: normal
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      # Same as in linux-tests.
       - name: Install the packed package and watch a directory
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: node js/scripts/fresh-install-test.js ${{ matrix.binary }} ${{ matrix.binary == 'prebuilt' && 'package/nsfw-*.tgz' || '' }}
+        run: node js/scripts/fresh-install-test.js source
 
   # The same against the musl binary, in Alpine, through docker: the runner can't run JavaScript actions in an Alpine
   # container on arm64.
   musl-tests:
     name: "Linux Tests (normal, node:${{ matrix.node }}-alpine, ${{ matrix.arch }}, Node ${{ matrix.node }}, prebuilt)"
-    needs: prebuild
+    needs: prebuild-linux
     strategy:
       fail-fast: false
       matrix:
@@ -153,34 +398,47 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: prebuilds-*
+          pattern: prebuilds-linux-*
           path: prebuilds
           merge-multiple: true
 
-      # The package prebuild.yaml packed, which release.yaml publishes.
-      - uses: actions/download-artifact@v8
-        with:
-          name: package
-          path: package
-
-      # The tests, then the fresh install even when they failed, as in linux-tests. The repository belongs to the
-      # runner's user, so git, which the specs run, has to be told it is safe.
-      - name: Run tests and install the packed package
+      # The repository belongs to the runner's user, so git, which the specs run, has to be told it is safe.
+      - name: Run tests
+        id: tests
         run: |
           docker run --rm -v "$PWD:/w" -w /w -e NSFW_TEST_SUITE=normal -e NSFW_TEST_PREBUILT=1 node:${{ matrix.node }}-alpine sh -euc '
             apk add --no-cache git
             git config --global --add safe.directory "*"
             npm install --global "$(node -p "require(\"./package.json\").packageManager")"
             pnpm install --frozen-lockfile
-            status=0
-            pnpm test || status=$?
-            node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz
-            exit $status
+            pnpm test
           '
+
+      # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
+      # has usually finished by the time the tests have.
+      - name: Wait for the package
+        id: package
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js package Pack
+
+      - uses: actions/download-artifact@v8
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: package
+          path: package
+
+      # Same as in linux-tests, in Alpine.
+      - name: Install the packed package and watch a directory
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w node:${{ matrix.node }}-alpine \
+            sh -c 'node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz'
 
   macos-tests:
     name: "MacOS Tests (${{ matrix.arch }}, Node ${{ matrix.node }})"
-    needs: prebuild
+    needs: prebuild-darwin
     strategy:
       fail-fast: false
       matrix:
@@ -197,15 +455,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: prebuilds-*
+          pattern: prebuilds-darwin-*
           path: prebuilds
           merge-multiple: true
-
-      # The package prebuild.yaml packed, which release.yaml publishes.
-      - uses: actions/download-artifact@v8
-        with:
-          name: package
-          path: package
 
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
@@ -225,15 +477,30 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm test
 
+      # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
+      # has usually finished by the time the tests have.
+      - name: Wait for the package
+        id: package
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js package Pack
+
+      - uses: actions/download-artifact@v8
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: package
+          path: package
+
       # Same as in linux-tests.
       - name: Install the packed package and watch a directory
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         shell: bash
         run: node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz
 
   windows-tests:
     name: "Windows Tests (${{ matrix.arch }}, Node ${{ matrix.node }})"
-    needs: prebuild
+    needs: prebuild-windows
     strategy:
       fail-fast: false
       matrix:
@@ -247,15 +514,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: prebuilds-*
+          pattern: prebuilds-win32-*
           path: prebuilds
           merge-multiple: true
-
-      # The package prebuild.yaml packed, which release.yaml publishes.
-      - uses: actions/download-artifact@v8
-        with:
-          name: package
-          path: package
 
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
@@ -273,15 +534,30 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm test
 
+      # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
+      # has usually finished by the time the tests have.
+      - name: Wait for the package
+        id: package
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js package Pack
+
+      - uses: actions/download-artifact@v8
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: package
+          path: package
+
       # Same as in linux-tests.
       - name: Install the packed package and watch a directory
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         shell: bash
         run: node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz
 
   freebsd-tests:
     name: "FreeBSD Tests (${{ matrix.release }}, x64, prebuilt)"
-    needs: prebuild
+    needs: pack
     strategy:
       fail-fast: false
       matrix:
@@ -326,16 +602,22 @@ jobs:
   tests-passed:
     name: "Tests passed"
     if: ${{ always() }}
-    needs: [prebuild, linux-slow-tests, linux-tests, musl-tests, macos-tests, windows-tests, freebsd-tests]
+    needs: [prebuild-linux, prebuild-darwin, prebuild-windows, prebuild-freebsd, pack, linux-slow-tests, linux-tests,
+      linux-source-tests, musl-tests, macos-tests, windows-tests, freebsd-tests]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Check matrix results
         run: |
-          echo 'prebuild=${{ needs.prebuild.result }} linux-slow=${{ needs.linux-slow-tests.result }} linux=${{ needs.linux-tests.result }} musl=${{ needs.musl-tests.result }} macos=${{ needs.macos-tests.result }} windows=${{ needs.windows-tests.result }} freebsd=${{ needs.freebsd-tests.result }}'
-          test '${{ needs.prebuild.result }}' = success
+          echo 'prebuild=${{ needs.prebuild-linux.result }}/${{ needs.prebuild-darwin.result }}/${{ needs.prebuild-windows.result }}/${{ needs.prebuild-freebsd.result }} pack=${{ needs.pack.result }} linux-slow=${{ needs.linux-slow-tests.result }} linux=${{ needs.linux-tests.result }} linux-source=${{ needs.linux-source-tests.result }} musl=${{ needs.musl-tests.result }} macos=${{ needs.macos-tests.result }} windows=${{ needs.windows-tests.result }} freebsd=${{ needs.freebsd-tests.result }}'
+          test '${{ needs.prebuild-linux.result }}' = success
+          test '${{ needs.prebuild-darwin.result }}' = success
+          test '${{ needs.prebuild-windows.result }}' = success
+          test '${{ needs.prebuild-freebsd.result }}' = success
+          test '${{ needs.pack.result }}' = success
           test '${{ needs.linux-slow-tests.result }}' = success
           test '${{ needs.linux-tests.result }}' = success
+          test '${{ needs.linux-source-tests.result }}' = success
           test '${{ needs.musl-tests.result }}' = success
           test '${{ needs.macos-tests.result }}' = success
           test '${{ needs.windows-tests.result }}' = success

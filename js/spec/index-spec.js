@@ -1,4 +1,4 @@
-const { afterEach, beforeEach, describe } = require('node:test');
+const { describe } = require('node:test');
 const assert = require('assert');
 const cp = require('child_process');
 const { once } = require('events');
@@ -9,8 +9,8 @@ const path = require('path');
 const { isDeepStrictEqual, promisify } = require('util');
 
 const {
-  DEBOUNCE, WORKDIR: workDir, barrier, countInotifyWatches, it, mkdirp, outputFile, remove, sleep, untilNextSecond,
-  waitForEvent, waitUntil, watchCountReaches
+  DEBOUNCE, WORKDIR: workDir, afterEach, barrier, beforeEach, countInotifyWatches, it, mkdirp, outputFile, remove,
+  sleep, untilNextSecond, waitForEvent, waitUntil, watchCountReaches
 } = require('./common');
 
 const nsfw = require('../dist');
@@ -2452,7 +2452,9 @@ describe('Node Sentinel File Watcher', function() {
 
     it('reports the first events at once and an error without waiting out debounceMS', async function() {
       const inPath = path.join(workDir, 'test4');
-      const debounceMS = 10000;
+      // The longest allowed, so half of it is a bound no slow runner reaches while it still tells a delivery that
+      // waited out the debounce: on a loaded macOS x64 runner the first event once took more than 5 s.
+      const debounceMS = 60000;
       const events = [];
       let error = null;
       let watch = await nsfw(inPath, batch => events.push(...batch), {

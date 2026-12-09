@@ -1,4 +1,3 @@
-const { after, afterEach, before, beforeEach } = require('node:test');
 const assert = require('assert');
 const cp = require('child_process');
 const fs = require('fs');
@@ -6,7 +5,8 @@ const fsp = require('fs/promises');
 const path = require('path');
 const nsfw = require('../../dist');
 const {
-  WORKDIR: workDir, barrier: barrierIn, eventually, mkdirp, outputFile, remove, sleep, waitForEvent, waitUntil
+  WORKDIR: workDir, after, afterEach, barrier: barrierIn, before, beforeEach, eventually, mkdirp, outputFile, remove,
+  sleep, waitForEvent, waitUntil
 } = require('../common');
 
 module.exports = function fixture() {

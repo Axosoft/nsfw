@@ -10,10 +10,17 @@ exports.WORKDIR = path.resolve(__dirname, '../../mockfs');
 exports.sleep = util.promisify(setTimeout);
 
 // node:test's it() with a timeout of its own, as mocha's this.timeout() gave: --test-timeout would bound every suite
-// and every file's process as a whole too.
+// and every file's process as a whole too. A test that hangs fails by its name instead of running into the CI job's
+// timeout.
+const TIMEOUT_MS = 120000;
 exports.it = (name, options, fn) => typeof options === 'function' ?
-  test.it(name, { timeout: 120000 }, options) : test.it(name, { timeout: 120000, ...options }, fn);
+  test.it(name, { timeout: TIMEOUT_MS }, options) : test.it(name, { timeout: TIMEOUT_MS, ...options }, fn);
 exports.it.skip = test.it.skip;
+
+// The hooks have no timeout by default either, and a watcher that never stops hangs one as surely as a test.
+for (const hook of ['before', 'after', 'beforeEach', 'afterEach']) {
+  exports[hook] = (fn, options) => test[hook](fn, { timeout: TIMEOUT_MS, ...options });
+}
 
 // What read() returns for each descriptor this process holds (Linux), skipping those closed meanwhile.
 exports.readDescriptors = function(read) {

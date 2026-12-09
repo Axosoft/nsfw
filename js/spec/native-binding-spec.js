@@ -1,11 +1,11 @@
-const { after, afterEach, before, beforeEach, describe } = require('node:test');
+const { describe } = require('node:test');
 const assert = require('assert');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
-const { it, remove, waitUntil } = require('./common');
+const { after, afterEach, before, beforeEach, it, remove, waitUntil } = require('./common');
 
 const nsfw = require('../dist');
 

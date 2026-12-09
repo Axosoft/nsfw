@@ -24,8 +24,8 @@ jobs:
   # Builds the Node-API binary for every supported platform with prebuildify, then packs them with the rest of the
   # package. Node-API's ABI doesn't change between Node versions, so each platform gets a single binary, built against
   # Node 22, the oldest supported. The test jobs test these binaries, as published: each waits only for the build of
-  # its own platform, and for the package just before installing it, so a slow build elsewhere, such as FreeBSD's in a
-  # VM, doesn't hold them up. release.yaml publishes the package packed here.
+  # its own platform, once it needs it, and for the package just before installing it, so a slow build elsewhere, such
+  # as FreeBSD's in a VM, doesn't hold them up. release.yaml publishes the package packed here.
   #
   # Each libc is built in its own image: manylinux_2_28 links against glibc 2.28 (its gcc-toolset links the newer
   # libstdc++ symbols statically), and Alpine against musl. Both run through docker instead of as job containers
@@ -264,10 +264,10 @@ jobs:
 
   # The normal suite runs against the prebuilt binary, without a toolchain installed. The addon is built on
   # Node-API, whose ABI doesn't change between Node versions, so only x64 runs it on every supported Node; the rest
-  # run the active LTS.
+  # run the active LTS. The prebuilt-binary jobs start with the prebuilds and wait for their platform's binary only
+  # before the normal suite, so installing, and on macOS and Windows the test build and its suite, run meanwhile.
   linux-tests:
     name: "Linux Tests (normal, ${{ matrix.container }}, ${{ matrix.arch }}, Node ${{ matrix.node }}, prebuilt)"
-    needs: prebuild-linux
     strategy:
       fail-fast: false
       matrix:
@@ -283,14 +283,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: prebuilds-linux-*
-          path: prebuilds
-          merge-multiple: true
-
       # Runs before setup-node: the Node 26+ binaries link libatomic, which the bare Ubuntu image doesn't ship.
-      - name: Install dependencies
+      - name: Install system dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -304,14 +298,33 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
+      # Without the install script, which finds no prebuilt binary yet: the test script builds or loads the binary it
+      # tests.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # Waits for the binary of this platform only now, so the steps above run while it builds.
+      - name: Wait for the prebuilt binary
+        id: wait-prebuilt
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js prebuilds-linux-${{ matrix.arch }}-glibc "Prebuild (linux-${{ matrix.arch }}, glibc)"
+
+      - uses: actions/download-artifact@v8
+        id: prebuilt
+        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
+        with:
+          name: prebuilds-linux-${{ matrix.arch }}-glibc
+          path: prebuilds
+
       - name: Run tests
         id: tests
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' }}
         env:
           NSFW_TEST_SUITE: normal
           NSFW_TEST_PREBUILT: 1
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm test
+        run: pnpm test
 
       # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
       # has usually finished by the time the tests have.
@@ -385,7 +398,6 @@ jobs:
   # container on arm64.
   musl-tests:
     name: "Linux Tests (normal, node:${{ matrix.node }}-alpine, ${{ matrix.arch }}, Node ${{ matrix.node }}, prebuilt)"
-    needs: prebuild-linux
     strategy:
       fail-fast: false
       matrix:
@@ -396,23 +408,37 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: prebuilds-linux-*
-          path: prebuilds
-          merge-multiple: true
-
-      # The repository belongs to the runner's user, so git, which the specs run, has to be told it is safe.
-      - name: Run tests
-        id: tests
+      # One container for every step, which mounts the checkout, so the binary downloaded meanwhile shows up in it. The
+      # repository belongs to the runner's user, so git, which the specs run, has to be told it is safe.
+      - name: Start Alpine and install dependencies
         run: |
-          docker run --rm -v "$PWD:/w" -w /w -e NSFW_TEST_SUITE=normal -e NSFW_TEST_PREBUILT=1 node:${{ matrix.node }}-alpine sh -euc '
+          docker run -d --rm --name alpine -v "$PWD:/w" -w /w node:${{ matrix.node }}-alpine sleep infinity
+          docker exec alpine sh -euc '
             apk add --no-cache git
             git config --global --add safe.directory "*"
             npm install --global "$(node -p "require(\"./package.json\").packageManager")"
-            pnpm install --frozen-lockfile
-            pnpm test
+            pnpm install --frozen-lockfile --ignore-scripts
           '
+
+      # Waits for the binary of this platform only now, so the steps above run while it builds.
+      - name: Wait for the prebuilt binary
+        id: wait-prebuilt
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js prebuilds-linux-${{ matrix.arch }}-musl "Prebuild (linux-${{ matrix.arch }}, musl)"
+
+      - uses: actions/download-artifact@v8
+        id: prebuilt
+        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
+        with:
+          name: prebuilds-linux-${{ matrix.arch }}-musl
+          path: prebuilds
+
+      - name: Run tests
+        id: tests
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' }}
+        run: docker exec -e NSFW_TEST_SUITE=normal -e NSFW_TEST_PREBUILT=1 alpine pnpm test
 
       # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
       # has usually finished by the time the tests have.
@@ -432,13 +458,10 @@ jobs:
       # Same as in linux-tests, in Alpine.
       - name: Install the packed package and watch a directory
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        run: |
-          docker run --rm -v "$PWD:/w" -w /w node:${{ matrix.node }}-alpine \
-            sh -c 'node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz'
+        run: docker exec alpine sh -c 'node js/scripts/fresh-install-test.js prebuilt package/nsfw-*.tgz'
 
   macos-tests:
     name: "MacOS Tests (${{ matrix.arch }}, Node ${{ matrix.node }})"
-    needs: prebuild-darwin
     strategy:
       fail-fast: false
       matrix:
@@ -453,12 +476,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: prebuilds-darwin-*
-          path: prebuilds
-          merge-multiple: true
-
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
         with:
@@ -467,15 +484,41 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      # Also builds the slow binary and runs the slow suite, whose macOS specs inject the events FSEvents sends when
-      # it loses some.
-      - name: Run tests
-        id: tests
+      # Without the install script, which finds no prebuilt binary yet: the test script builds or loads the binary it
+      # tests.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # Builds the slow binary and runs the slow suite, whose macOS specs inject the events FSEvents sends when it loses
+      # some, while the prebuilt binary builds.
+      - name: Run the slow suite
         env:
+          NSFW_TEST_SUITE: slow
+        run: pnpm test
+
+      # Waits for the binary of this platform only now, so the steps above run while it builds.
+      - name: Wait for the prebuilt binary
+        id: wait-prebuilt
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js prebuilds-darwin-${{ matrix.arch }} "Prebuild (darwin-${{ matrix.arch }})"
+
+      - uses: actions/download-artifact@v8
+        id: prebuilt
+        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
+        with:
+          name: prebuilds-darwin-${{ matrix.arch }}
+          path: prebuilds
+
+      # Runs even when the slow suite failed, so both results show.
+      - name: Run the normal suite
+        id: tests
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' }}
+        env:
+          NSFW_TEST_SUITE: normal
           NSFW_TEST_PREBUILT: 1
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm test
+        run: pnpm test
 
       # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
       # has usually finished by the time the tests have.
@@ -500,7 +543,6 @@ jobs:
 
   windows-tests:
     name: "Windows Tests (${{ matrix.arch }}, Node ${{ matrix.node }})"
-    needs: prebuild-windows
     strategy:
       fail-fast: false
       matrix:
@@ -512,12 +554,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: prebuilds-win32-*
-          path: prebuilds
-          merge-multiple: true
-
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
         with:
@@ -526,13 +562,41 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - name: Run tests
-        id: tests
+      # Without the install script, which finds no prebuilt binary yet: the test script builds or loads the binary it
+      # tests.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # On Windows the slow suite is the faults suite: it builds the binary with NSFW_TEST_FAULTS and runs its specs,
+      # while the prebuilt binary builds.
+      - name: Run the faults suite
         env:
+          NSFW_TEST_SUITE: slow
+        run: pnpm test
+
+      # Waits for the binary of this platform only now, so the steps above run while it builds.
+      - name: Wait for the prebuilt binary
+        id: wait-prebuilt
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node js/scripts/wait-for-artifact.js prebuilds-win32-${{ matrix.arch }} "Prebuild (win32-${{ matrix.arch }})"
+
+      - uses: actions/download-artifact@v8
+        id: prebuilt
+        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
+        with:
+          name: prebuilds-win32-${{ matrix.arch }}
+          path: prebuilds
+
+      # Runs even when the faults suite failed, so both results show.
+      - name: Run the normal suite
+        id: tests
+        if: ${{ !cancelled() && steps.prebuilt.outcome == 'success' }}
+        env:
+          NSFW_TEST_SUITE: normal
           NSFW_TEST_PREBUILT: 1
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm test
+        run: pnpm test
 
       # The package the pack job packs, which release.yaml publishes. Pack waits for every platform's build, which
       # has usually finished by the time the tests have.

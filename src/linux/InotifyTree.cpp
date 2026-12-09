@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 
 // Whether a failed lookup or read of a directory tells that it isn't there, or may not be read.
@@ -30,6 +31,14 @@ struct DirectoryListing {
     free(entries);
   }
 };
+
+int isChildEntry(const dirent *entry) {
+  return std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0;
+}
+
+int mayBeDirectory(const dirent *entry) {
+  return (entry->d_type == DT_DIR || entry->d_type == DT_LNK || entry->d_type == DT_UNKNOWN) && isChildEntry(entry);
+}
 }
 
 static const WatchError ROOT_CHANGED_ERROR = {
@@ -114,24 +123,11 @@ InotifyTree::InotifyTree(int inotifyInstance, std::string path, const std::vecto
   }
   mWatchedDirectory = { file.st_dev, file.st_ino };
   setExcludedPaths(excludedPaths);
-  mRootExcluded = std::find(mExcludedPaths.begin(), mExcludedPaths.end(), mWatchedPath) != mExcludedPaths.end();
 
-  // A reference, not an iterator: the scan's insertions may rehash the map, which only invalidates iterators.
-  InotifyNode *&rootEntry = mNodesByDirectory.emplace(mWatchedDirectory, nullptr).first->second;
-  InotifyNode *root = new InotifyNode(
-    this,
-    NULL,
-    InotifyNode::createFullPath(directory, watchName),
-    watchName,
-    file.st_dev,
-    file.st_ino,
-    true
-  );
-  if (!root->isAlive()) {
-    delete root;
+  auto root = std::make_unique<InotifyNode>(this, nullptr, watchName, mWatchedDirectory, true);
+  if (!root->start(InotifyNode::createFullPath(directory, watchName))) {
     return;
   }
-  rootEntry = root;
   // Nothing moved during the initial scan has events coming: a directory seen twice is seen through a symlink or a
   // mount. Where the tree has it at the symlink, its own place is kept, for its node to take once the symlink no longer
   // has it, see takeOwnPlace().
@@ -142,13 +138,14 @@ InotifyTree::InotifyTree(int inotifyInstance, std::string path, const std::vecto
       eraseSighting(watchDescriptor);
     }
   }
-  mRoot = root;
+  mRoot = root.get();
   // With every node there: what an excluded path named or didn't while the scan ran, by a way that led elsewhere
   // once the directories on it were watched, see followWay().
   revalidateRejected(nullptr);
   // The scan asked the filter about every directory already.
-  excludeNamed(root, mExcludedNames, nullptr, false);
+  excludeNamed(root.get(), mExcludedNames, nullptr, false);
   revalidateLinks(true, nullptr);
+  root.release();
 }
 
 // By identity, not only existence: a directory above the watched path that is renamed, with another one put in its
@@ -163,21 +160,16 @@ InotifyTree::WatchedPathStatus InotifyTree::watchedPathStatus() const {
 }
 
 void InotifyTree::addDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent) {
-  auto nodeIterator = mInotifyNodeByWatchDescriptor.find(wd);
-  if (nodeIterator == mInotifyNodeByWatchDescriptor.end()) {
+  InotifyNode *node = mInotifyNodeByWatchDescriptor.find(wd);
+  if (node == NULL) {
     return;
   }
 
-  InotifyNode *node = nodeIterator->second;
   bool gone = node->createChild(node->getFullPath(), name, emitCreatedEvent);
   if (gone) {
     // Gone before its event was handled; a rename of this directory may have taken it, see rescanIncomplete().
     markScanIncomplete(node);
   }
-}
-
-void InotifyTree::addNodeReferenceByWD(int wd, InotifyNode *node) {
-  mInotifyNodeByWatchDescriptor[wd] = node;
 }
 
 WatchError InotifyTree::getError() {
@@ -194,12 +186,12 @@ WatchError InotifyTree::getError() {
 }
 
 bool InotifyTree::getPath(std::string &out, int wd) {
-  auto nodeIterator = mInotifyNodeByWatchDescriptor.find(wd);
-  if (nodeIterator == mInotifyNodeByWatchDescriptor.end()) {
+  InotifyNode *node = mInotifyNodeByWatchDescriptor.find(wd);
+  if (node == NULL) {
     return false;
   }
 
-  out = nodeIterator->second->getFullPath();
+  out = node->getFullPath();
   return true;
 }
 
@@ -225,6 +217,19 @@ bool InotifyTree::isRootExcluded() const {
   return mRootExcluded;
 }
 
+bool InotifyTree::excludesRoot(const std::vector<std::string> &excludedPaths) const {
+  return std::find(excludedPaths.begin(), excludedPaths.end(), mWatchedPath) != excludedPaths.end();
+}
+
+bool InotifyTree::suppressesRootEvent(int wd, uint32_t mask, size_t offset) const {
+  if ((!mRootExcluded && readPosition(offset) > mSuppressedRootThrough) ||
+      (mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF))) {
+    return false;
+  }
+  InotifyNode *root = mRoot.load();
+  return root != nullptr && wd == root->getWatchDescriptor();
+}
+
 bool InotifyTree::hasErrored() {
   {
     std::lock_guard<std::mutex> lock(mErrorMutex);
@@ -246,14 +251,12 @@ bool InotifyTree::isRootAlive() {
 }
 
 bool InotifyTree::nodeExists(int wd) {
-  auto nodeIterator = mInotifyNodeByWatchDescriptor.find(wd);
-  return nodeIterator != mInotifyNodeByWatchDescriptor.end();
+  return mInotifyNodeByWatchDescriptor.find(wd) != NULL;
 }
 
 void InotifyTree::removeDirectory(int wd, EmitCreatedEvent emitCreatedEvent) {
-  auto nodeIterator = mInotifyNodeByWatchDescriptor.find(wd);
-  if (nodeIterator != mInotifyNodeByWatchDescriptor.end()) {
-    InotifyNode *node = nodeIterator->second;
+  InotifyNode *node = mInotifyNodeByWatchDescriptor.find(wd);
+  if (node != NULL) {
     InotifyNode *parent = node->getParent();
     if (parent == NULL) {
       // The error goes first, so the delivery thread never finds the root gone without it and reports a generic one.
@@ -460,9 +463,7 @@ bool InotifyTree::removeDroppedWatch(int wd) {
 }
 
 void InotifyTree::removeNodeReferenceByWD(int wd, InotifyNode *node) {
-  auto nodeIterator = mInotifyNodeByWatchDescriptor.find(wd);
-  if (nodeIterator != mInotifyNodeByWatchDescriptor.end() && nodeIterator->second == node) {
-    mInotifyNodeByWatchDescriptor.erase(nodeIterator);
+  if (mInotifyNodeByWatchDescriptor.erase(node)) {
     // Its events are dropped from now on. The watch itself goes later, see mDroppedWatches.
     mDroppedWatches[wd] = { mExcluding };
     eraseSighting(wd);
@@ -525,14 +526,12 @@ bool InotifyTree::renameDirectory(
   }
   entryChanged(toWd, toName, false, emitCreatedEvent);
 
-  auto fromNodeIterator = mInotifyNodeByWatchDescriptor.find(fromWd);
-  auto toNodeIterator = mInotifyNodeByWatchDescriptor.find(toWd);
-  if (fromNodeIterator == mInotifyNodeByWatchDescriptor.end() || toNodeIterator == mInotifyNodeByWatchDescriptor.end()) {
+  InotifyNode *fromNode = mInotifyNodeByWatchDescriptor.find(fromWd);
+  InotifyNode *toNode = mInotifyNodeByWatchDescriptor.find(toWd);
+  if (fromNode == NULL || toNode == NULL) {
     return true;
   }
 
-  InotifyNode *fromNode = fromNodeIterator->second;
-  InotifyNode *toNode = toNodeIterator->second;
   InotifyNode *child = fromNode->findDescendant(fromName);
   if (!child) {
     // Rejected by the filter where it was: that name is gone.
@@ -1052,13 +1051,14 @@ void InotifyTree::setError(const WatchError &error) {
   }
 }
 
-// The node that has the directory `file` is of, at whatever path, NULL if none has it.
+// A node reserves its directory before it scans, but lookups may use it only after the scan succeeds.
+InotifyTree::InotifyNode *InotifyTree::findStartedNode(const Directory &directory) {
+  InotifyNode *node = mNodesByDirectory.find(directory);
+  return node != nullptr && node->isAlive() ? node : nullptr;
+}
+
 InotifyTree::InotifyNode * InotifyTree::findNodeOf(const struct stat &file) {
-  if (!S_ISDIR(file.st_mode)) {
-    return nullptr;
-  }
-  auto entry = mNodesByDirectory.find({ file.st_dev, file.st_ino });
-  return entry == mNodesByDirectory.end() ? nullptr : entry->second;
+  return S_ISDIR(file.st_mode) ? findStartedNode({ file.st_dev, file.st_ino }) : nullptr;
 }
 
 InotifyTree::InotifyNode * InotifyTree::findNodeByPath(const std::string path) {
@@ -1092,12 +1092,12 @@ InotifyTree::InotifyNode *InotifyTree::findAttachedAlias(const std::string &path
 }
 
 InotifyTree::~InotifyTree() {
+  mStopping = true;
   delete mRoot.exchange(NULL);
 }
 
 InotifyTree::InotifyNode *InotifyTree::findNodeByWatchDescriptor(int watchDescriptor) {
-  auto nodeIterator = mInotifyNodeByWatchDescriptor.find(watchDescriptor);
-  return nodeIterator == mInotifyNodeByWatchDescriptor.end() ? NULL : nodeIterator->second;
+  return mInotifyNodeByWatchDescriptor.find(watchDescriptor);
 }
 
 // A scan found, at `name` in `scanning`, a directory another node holds. Either the directory moved here
@@ -1295,8 +1295,7 @@ void InotifyTree::queueLinksLookingUp(InotifyNode *directory, const std::string 
 // event of that move is dropped, see isQuarantined().
 void InotifyTree::settleChangedLinks(EmitCreatedEvent emitCreatedEvent) {
   auto findHolder = [this](const Directory &directory) -> InotifyNode * {
-    auto entry = mNodesByDirectory.find(directory);
-    InotifyNode *holder = entry == mNodesByDirectory.end() ? NULL : entry->second;
+    InotifyNode *holder = findStartedNode(directory);
     return holder == NULL || findNodeByWatchDescriptor(holder->getWatchDescriptor()) != holder ? NULL : holder;
   };
   std::vector<std::pair<size_t, Directory>> byDepth;
@@ -1698,7 +1697,7 @@ void InotifyTree::discardNode(InotifyNode *node, Departure departure, EmitCreate
   settleKept(steps, emitCreatedEvent);
 }
 
-// The watched path itself, when excluded, is still watched: its events are dropped instead, see isRootExcluded().
+// The watch on the root detects when the watched directory disappears, even while delivery is suppressed.
 bool InotifyTree::isExcluded(const std::string &path) const {
   return path != mWatchedPath && mExcluded.count(path) > 0;
 }
@@ -1742,10 +1741,12 @@ void InotifyTree::setExcludedPaths(const std::vector<std::string> &excludedPaths
   }
   mExcludedPaths = excludedPaths;
   mExcluded = std::unordered_set<std::string>(excludedPaths.begin(), excludedPaths.end());
+  mRootExcluded = mExcluded.count(mWatchedPath) > 0;
   mExcludedNames.clear();
   InotifyNode *root = mRoot.load();
   std::unordered_set<std::string> ways;
   for (const std::string &path : mExcludedPaths) {
+    if (mRootExcluded) break;
     mExcludedNames.insert(path.substr(path.find_last_of('/') + 1));
     // Every directory it goes through, from the last one up to the watched path, or to one another path gave.
     const size_t names = findNamesBelowWatchedPath(path);
@@ -2403,7 +2404,6 @@ void InotifyTree::loadPhysicalExclusions() {
   mPhysicalExclusionsComplete = true;
   mPhysicalExclusions.clear();
   for (const std::string &path : mExcluded) {
-    // The watched root keeps its watches and suppresses events separately.
     struct stat file;
     char physical[PATH_MAX];
     if (path == mWatchedPath) {
@@ -2761,6 +2761,46 @@ void InotifyTree::collectPendingAncestors(std::string path, std::unordered_set<u
   }
 }
 
+void InotifyTree::pruneExcludedRoot(InotifyNode *root) {
+  mExcluding = true;
+  root->removeChildren();
+  mExcluding = false;
+  mScanReports.erase(root->getWatchDescriptor());
+  mIncompleteScans.erase(root);
+  mUnscannedRestorations.erase(root);
+  mRejectedByPath.erase(root);
+  mRejectedByAlias.erase(root);
+  mRejectedByFilter.erase(root);
+  mFilteredLinks.erase(root);
+  mRejectedLinks.erase(root);
+  mRetries.clear();
+  mSightedBehindMarker.clear();
+  mLinksToSettle.clear();
+  mPhysicalExclusions.clear();
+  mFilter->forgetSeenKinds();
+  cancelFound();
+}
+
+void InotifyTree::refreshRestoredRootRules() {
+  mFilter->forgetUnwatchedDirectoryRules();
+  const std::string directory = mFilter->infoExcludeDirectory();
+  if (directory != mWatchedPath) {
+    if (findNamesBelowWatchedPath(directory) == 0) return;
+    for (std::string ancestor = directory; ancestor != mWatchedPath; ancestor = getParentPath(ancestor)) {
+      if (isExcluded(ancestor)) return;
+    }
+    if (mFilter->isDirectoryIgnored(getParentPath(directory), directory.substr(directory.rfind('/') + 1), true)) {
+      return;
+    }
+    struct stat status;
+    if (stat(directory.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
+        excludesLink(directory, { status.st_dev, status.st_ino }, nullptr)) {
+      return;
+    }
+  }
+  mFilter->refreshUnwatchedInfoExclude();
+}
+
 std::future<bool> InotifyTree::updateExcludedPaths(
   const std::vector<std::string> &excludedPaths,
   EmitCreatedEvent emitCreatedEvent
@@ -2769,6 +2809,16 @@ std::future<bool> InotifyTree::updateExcludedPaths(
   auto completion = mCurrentUpdate->done.get_future();
   std::vector<std::string> removedExcludedPaths;
   std::unordered_set<std::string> newExcludedPaths(excludedPaths.begin(), excludedPaths.end());
+  const bool wasRootExcluded = mRootExcluded;
+  const bool rootExcluded = newExcludedPaths.count(mWatchedPath) > 0;
+  InotifyNode *root = mRoot.load();
+
+  if (root == nullptr || rootExcluded) {
+    setExcludedPaths(excludedPaths);
+    if (root != nullptr && !wasRootExcluded) pruneExcludedRoot(root);
+    mCurrentUpdate.reset();
+    return completion;
+  }
 
   for (auto excludedPath : mExcludedPaths) {
     if (newExcludedPaths.find(excludedPath) == newExcludedPaths.end()) {
@@ -2779,18 +2829,12 @@ std::future<bool> InotifyTree::updateExcludedPaths(
   // Keep the old exclusions while a previous move scans its contents. Its visible entries still
   // need CREATED, while an explicit re-inclusion must install its own subtree silently.
   if ((!mFound.empty() || !mChangedEntries.empty()) && !removedExcludedPaths.empty()) {
-    if (mRootExcluded && !newExcludedPaths.count(mWatchedPath)) {
-      for (Found &found : mFound) found.update = mCurrentUpdate;
-      for (ChangedEntry &entry : mChangedEntries) entry.update = mCurrentUpdate;
-      mCurrentUpdate->applied = false;
-    } else {
-      std::unordered_set<uint64_t> ancestors;
-      for (const std::string &path : removedExcludedPaths) collectPendingAncestors(path, ancestors);
-      for (Found &found : mFound) {
-        if (ancestors.count(found.adoption)) {
-          found.update = mCurrentUpdate;
-          mCurrentUpdate->applied = false;
-        }
+    std::unordered_set<uint64_t> ancestors;
+    for (const std::string &path : removedExcludedPaths) collectPendingAncestors(path, ancestors);
+    for (Found &found : mFound) {
+      if (ancestors.count(found.adoption)) {
+        found.update = mCurrentUpdate;
+        mCurrentUpdate->applied = false;
       }
     }
     if (!mCurrentUpdate->applied) {
@@ -2799,17 +2843,30 @@ std::future<bool> InotifyTree::updateExcludedPaths(
     }
   }
 
+  if (wasRootExcluded) {
+    // The scan replaces events queued while the root was excluded. Later events cover changes during the scan.
+    mSuppressedRootThrough = queuedThrough();
+    emitCreatedEvent = nullptr;
+  }
   setExcludedPaths(excludedPaths);
-  mRootExcluded = std::find(mExcludedPaths.begin(), mExcludedPaths.end(), mWatchedPath) != mExcludedPaths.end();
+  if (wasRootExcluded) refreshRestoredRootRules();
 
-  InotifyNode *root = mRoot.load();
-  if (root != NULL) {
+  {
     {
       // The directories found again share a pass, so one marker, whatever the number of paths: a marker per path would
       // remove another path's dropped watch each time, under the lock that keeps the event loop from reading them.
       Creating creating(this);
       RestorationScope restoration(this, true);
-      includeRejected(root, Rejections::ALL);
+      if (wasRootExcluded) {
+        const std::string fullPath = root->getFullPath();
+        if (!root->leadsToItself(fullPath)) {
+          setError(ROOT_CHANGED_ERROR);
+        } else if (!root->scan(fullPath, nullptr)) {
+          setError({"Could not scan watched directory: " + fullPath});
+        }
+      } else {
+        includeRejected(root, Rejections::ALL);
+      }
     }
     // Every excluded path is asked about, not only the new ones: one that stays may lead where it didn't, now that
     // the paths that are gone are watched again.
@@ -2829,7 +2886,7 @@ std::future<bool> InotifyTree::updateExcludedPaths(
       }
       settleChangedLinks(emitCreatedEvent);
     }
-    if (dropped) {
+    if (dropped || wasRootExcluded) {
       // What the directories just dropped no longer let an excluded path name, like the paths included again above.
       Creating creating(this);
       RestorationScope restoration(this, true);
@@ -2919,24 +2976,24 @@ static bool signalRegistration(const std::string &path) {
 InotifyTree::InotifyNode::InotifyNode(
   InotifyTree *tree,
   InotifyNode *parent,
-  const std::string &fullPath,
   std::string name,
-  dev_t device,
-  ino_t inodeNumber,
-  bool throughSymlink,
-  EmitCreatedEvent emitCreatedEvent
+  Directory directory,
+  bool throughSymlink
 ):
   mName(std::move(name)),
   mParent(parent),
   mTree(tree),
-  mDevice(device),
-  mInodeNumber(inodeNumber),
+  mDevice(directory.first),
+  mInodeNumber(directory.second),
   mWatchDescriptorInitialized(false),
   mAlive(false),
   mRegistrationChanged(false),
   mFoundAgain(false),
   mFoundByExclusionUpdate(false),
-  mThroughSymlink(throughSymlink) {
+  mThroughSymlink(throughSymlink) {}
+
+bool InotifyTree::InotifyNode::start(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent) {
+  mTree->mNodesByDirectory.insert(this);
   if (mParent == NULL) {
     mTree->mPathsOfTopNodes[this] = fullPath;
   }
@@ -2947,7 +3004,7 @@ InotifyTree::InotifyNode::InotifyNode(
   #endif
 
   if (!inotifyInit(fullPath)) {
-    return;
+    return false;
   }
 
   if (mFoundAgain) {
@@ -2955,10 +3012,11 @@ InotifyTree::InotifyNode::InotifyNode(
     uint64_t adoption = ++mTree->mLastAdoption;
     mTree->mAdoptions[this] = adoption;
     mTree->mFound.push_back({ adoption, mTree->mCurrentUpdate, mWatchDescriptor, emitCreatedEvent });
-    mAlive = true;
-    return;
+  } else if (!scan(fullPath, emitCreatedEvent)) {
+    return false;
   }
-  mAlive = scan(fullPath, emitCreatedEvent);
+  mAlive = true;
+  return true;
 }
 
 // Adds a child for each directory in this one, false if it can't be read. A rescan only adds the ones it has no child
@@ -2970,11 +3028,18 @@ InotifyTree::InotifyNode::InotifyNode(
 // fullPath: this node's. Creating a child moves no node, so it holds for the whole scan.
 bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent, bool rescan,
   bool reportEntries) {
+  if (mTree->isRootExcluded()) return true;
   // The directories found again wait for the whole scan, see settleFound(), and the physical exclusions are resolved
   // once for its symlinks, see loadPhysicalExclusions().
   InotifyTree::Creating creating(mTree);
+  // What it reports can't be told from its IN_CREATE where a rename may have put another directory at its path.
+  const bool reportEntry = !rescan || reportEntries;
+  // Only reporting or replacing a previously rejected symlink needs ordinary files. Filtering in scandir keeps
+  // those entries out of its allocations and its locale-ordered sort.
+  const bool listsFiles = (emitCreatedEvent && reportEntry) || mTree->mRejectedLinks.count(this) > 0;
   DirectoryListing listing;
-  listing.countOrError = scandir(fullPath.c_str(), &listing.entries, NULL, alphasort);
+  listing.countOrError = scandir(fullPath.c_str(), &listing.entries, listsFiles ? isChildEntry : mayBeDirectory,
+    alphasort);
   if (listing.countOrError < 0) {
     if (mTree->recordFilterScanFailure(errno, fullPath)) mTree->mUnscannedRestorations.insert(this);
     return false;
@@ -2991,23 +3056,14 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
 #endif
   mTree->mUnscannedRestorations.erase(this);
 
-  // What it reports can't be told from its IN_CREATE where a rename may have put another directory at its path.
-  const bool reportEntry = !rescan || reportEntries;
   uint64_t reportedUntil = 0;
-  if (emitCreatedEvent && reportEntry && listing.countOrError > 2 && mWatchDescriptorInitialized &&
+  if (emitCreatedEvent && reportEntry && listing.countOrError > 0 && mWatchDescriptorInitialized &&
     !mTree->isRootExcluded() && leadsToItself(fullPath)) {
     reportedUntil = mTree->queuedThrough();
   }
 
   for (int i = 0; i < listing.countOrError; ++i) {
     std::string fileName = listing.entries[i]->d_name;
-
-    if (
-      fileName == "." ||
-      fileName == ".."
-    ) {
-      continue;
-    }
 
     unsigned char type = listing.entries[i]->d_type;
     if (!mTree->mExcluded.empty() && mTree->isExcluded(createFullPath(fullPath, fileName))) {
@@ -3017,7 +3073,7 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
       }
       continue;
     }
-    if (rescan && mChildren.count(fileName) > 0) {
+    if (rescan && findChild(fileName) != NULL) {
       continue;
     }
 
@@ -3027,18 +3083,24 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
       mTree->markScanIncomplete(this);
     }
   }
+  mChildren.shrink_to_fit();
 
   return true;
 }
 
 InotifyTree::InotifyNode::~InotifyNode() {
+  // On shutdown the descriptor releases every watch and the indexes die with the tree.
+  if (mTree->mStopping) {
+    for (InotifyNode *child : mChildren) delete child;
+    return;
+  }
   if (mTree->needsEntryRetry()) {
     auto &entries = mTree->mChangedEntries;
     entries.erase(std::remove_if(entries.begin(), entries.end(), [this](const ChangedEntry &entry) {
       return entry.parent == this;
     }), entries.end());
   }
-  mTree->mNodesByDirectory.erase({ mDevice, mInodeNumber });
+  mTree->mNodesByDirectory.erase(this);
   mTree->mIncompleteScans.erase(this);
   mTree->mUnscannedRestorations.erase(this);
   mTree->mRejectedByPath.erase(this);
@@ -3058,12 +3120,26 @@ InotifyTree::InotifyNode::~InotifyNode() {
     mTree->mPathsOfTopNodes.erase(this);
   }
 
-  // Each child leaves the set once deleted: looking a name up compares with the children still in it.
-  while (!mChildren.empty()) {
-    auto child = mChildren.begin();
-    delete *child;
-    mChildren.erase(child);
+  removeChildren();
+}
+
+void InotifyTree::InotifyNode::removeChildren() {
+  // Keep the remaining children in name order without moving them as each watch is dropped.
+  for (InotifyNode *&child : mChildren) {
+    delete child;
+    child = nullptr;
   }
+  mChildren = Children();
+}
+
+InotifyTree::InotifyNode::Children::iterator InotifyTree::InotifyNode::childPlace(std::string_view name) {
+  return std::lower_bound(mChildren.begin(), mChildren.end(), name,
+    [](const InotifyNode *child, std::string_view name) { return child == nullptr || child->mName < name; });
+}
+
+InotifyTree::InotifyNode *InotifyTree::InotifyNode::findChild(std::string_view name) {
+  auto place = childPlace(name);
+  return place != mChildren.end() && (*place)->mName == name ? *place : NULL;
 }
 
 // Every child node is made here: by the scan of a new node, for a directory created or moved in after start(), and for
@@ -3077,6 +3153,7 @@ InotifyTree::InotifyNode::~InotifyNode() {
 // directory a filesystem lists as something else (a faulty FUSE daemon, a corrupted entry).
 bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const std::string &name,
   EmitCreatedEvent emitCreatedEvent, bool reportEntry, uint64_t reportedUntil, unsigned char type) {
+  if (mTree->isRootExcluded()) return false;
   if (mFoundAgain) {
     // Not scanned until the marker of its pass, see InotifyTree::settleFound(): that scan finds name. A child found
     // again before it would share its pass, and the events of this node's old watch that tell where the child went
@@ -3146,10 +3223,7 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
   // The directory is reserved before the child scans its contents, so a symlink back to it is not watched again. A
   // directory another node holds may have moved here, see InotifyTree::sight().
   const Directory identity = { file.st_dev, file.st_ino };
-  auto entry = mTree->mNodesByDirectory.emplace(identity, nullptr);
-  // A reference, not an iterator: the child's scan may rehash the map, which only invalidates iterators.
-  InotifyNode *&reserved = entry.first->second;
-  if (!entry.second) {
+  if (mTree->mNodesByDirectory.find(identity) != nullptr) {
     mTree->sight(this, fullPath, name, file, throughSymlink);
     return false;
   }
@@ -3162,21 +3236,12 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
     replacedAfterBytes = mTree->queuedThrough();
   }
 
-  InotifyNode *child = new InotifyNode(
-    mTree,
-    this,
-    path,
-    name,
-    file.st_dev,
-    file.st_ino,
-    throughSymlink,
-    emitCreatedEvent
-  );
+  auto child = std::make_unique<InotifyNode>(mTree, this, name, identity, throughSymlink);
 
-  if (child->isAlive()) {
-    if (replacedAfterBytes != 0) mTree->mReplacementQueuedThrough.emplace(child, replacedAfterBytes);
-    reserved = child;
-    adopt(child);
+  if (child->start(path, emitCreatedEvent)) {
+    if (replacedAfterBytes != 0) mTree->mReplacementQueuedThrough.emplace(child.get(), replacedAfterBytes);
+    adopt(child.get());
+    InotifyNode *startedChild = child.release();
     if (PHYSICAL_DIRECTORY_EXCLUSIONS && throughSymlink) {
       // Also with no excluded path yet: once the symlink dangles, where it led can't be asked anymore, and a later
       // update may exclude where its directory went. One lookup for each directory held at a symlink.
@@ -3185,7 +3250,7 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
         leadsTo(physical, false, file.st_dev, file.st_ino)) {
         linkTarget = physical;
       }
-      mTree->mLinkNodes[child] = { std::move(linkTarget), false };
+      mTree->mLinkNodes[startedChild] = { std::move(linkTarget), false };
     }
     mTree->directoryChanged(identity, this);
     return false;
@@ -3195,11 +3260,10 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
     mTree->deferChangedEntry({ this, name, emitCreatedEvent, mTree->mRestoringExclusions, mTree->mCurrentUpdate,
       mTree->mLastRemoval, 0 });
   }
-  if (mTree->mUnscannedRestorations.count(child)) {
+  if (mTree->mUnscannedRestorations.count(child.get())) {
     mTree->setRejected(this, name, Rejected::BY_FILTER);
   }
-  // Its destructor releases the reservation.
-  delete child;
+  child.reset();
   return lstat(path.c_str(), &file) < 0 && (errno == ENOENT || errno == ENOTDIR);
 }
 
@@ -3212,8 +3276,7 @@ InotifyTree::InotifyNode *InotifyTree::InotifyNode::findDescendant(const std::st
     if (end == std::string::npos) {
       end = relativePath.size();
     }
-    auto child = node->mChildren.find(relativePath.substr(start, end - start));
-    node = child == node->mChildren.end() ? NULL : *child;
+    node = node->findChild(std::string_view(relativePath).substr(start, end - start));
     start = end + 1;
   }
   return node;
@@ -3255,10 +3318,6 @@ const std::string &InotifyTree::InotifyNode::getName() const {
   return mName;
 }
 
-bool InotifyTree::InotifyNode::isAlive() {
-  return mAlive;
-}
-
 // Whether its path still leads to its directory, which a rename still queued may have changed.
 bool InotifyTree::InotifyNode::leadsToItself() {
   return leadsToItself(getFullPath());
@@ -3290,7 +3349,9 @@ int InotifyTree::InotifyNode::getWatchDescriptor() {
 bool InotifyTree::InotifyNode::rewatch(uint64_t marker, int &replaced) {
   int old = mWatchDescriptor;
   auto &byWatchDescriptor = mTree->mInotifyNodeByWatchDescriptor;
-  byWatchDescriptor.erase(old);
+  // Before its watch descriptor changes, which it is found by.
+  byWatchDescriptor.erase(this);
+  mWatchDescriptorInitialized = false;
   mTree->mQuarantined.erase(old);
   mTree->mScanReports.erase(old);
   replaced = 0;
@@ -3313,16 +3374,16 @@ bool InotifyTree::InotifyNode::rewatch(uint64_t marker, int &replaced) {
     handleWatchFailure(errno, fullPath);
   }
   bool owned = mWatchDescriptor != -1 && mTree->mDroppedWatches.count(mWatchDescriptor) == 0 &&
-    byWatchDescriptor.count(mWatchDescriptor) == 0;
+    byWatchDescriptor.find(mWatchDescriptor) == NULL;
   if (!registrationMatchesPath(fullPath) || !owned) {
     if (owned) {
       // A rename put another directory here. Retire its watch with the other dropped watches.
       mTree->mDroppedWatches[mWatchDescriptor] = { false };
     }
-    mWatchDescriptorInitialized = false;
     return false;
   }
-  mTree->addNodeReferenceByWD(mWatchDescriptor, this);
+  byWatchDescriptor.insert(this);
+  mWatchDescriptorInitialized = true;
   return true;
 }
 
@@ -3390,7 +3451,6 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
 
 bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
   if (mTree->hasErrored()) {
-    mAlive = false;
     return false;
   }
 
@@ -3413,7 +3473,6 @@ bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
       mTree->mDroppedWatches[mWatchDescriptor] = { false };
     }
     if (!mRegistrationChanged && mParent) mTree->markScanIncomplete(mParent);
-    mAlive = false;
     return false;
   }
   if (mWatchDescriptor != -1 && mParent != NULL && dropped != mTree->mDroppedWatches.end()) {
@@ -3424,36 +3483,44 @@ bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
     mFoundAgain = true;
   }
 
-  mAlive = (mWatchDescriptor != -1);
-
-  if (!mAlive) {
+  if (mWatchDescriptor == -1) {
     handleWatchFailure(errno, fullPath);
     return false;
   }
 
+  mTree->mInotifyNodeByWatchDescriptor.insert(this);
   mWatchDescriptorInitialized = true;
-  mTree->addNodeReferenceByWD(mWatchDescriptor, this);
 
-  return mAlive;
+  return true;
+}
+
+void InotifyTree::InotifyNode::eraseChild(Children::iterator place) {
+  mChildren.erase(place);
+  // Release the space of a once-wide directory without reallocating on each removal.
+  if (mChildren.empty() || mChildren.size() < mChildren.capacity() / 4) {
+    mChildren.shrink_to_fit();
+  }
 }
 
 bool InotifyTree::InotifyNode::removeChild(std::string name) {
-  auto child = mChildren.find(name);
-  if (child != mChildren.end()) {
-    delete *child;
-    mChildren.erase(child);
-    return true;
+  auto place = childPlace(name);
+  if (place == mChildren.end() || (*place)->mName != name) {
+    return false;
   }
-  return false;
+  // Watch removal updates the alias indexes without changing this list, so place remains valid.
+  delete *place;
+  eraseChild(place);
+  return true;
 }
 
 // Takes child as the one with its name, in place of any other.
 void InotifyTree::InotifyNode::adopt(InotifyNode *child) {
-  auto existing = mChildren.find(child->mName);
-  if (existing != mChildren.end()) {
-    mChildren.erase(existing);
+  auto place = childPlace(child->mName);
+  if (place != mChildren.end() && (*place)->mName == child->mName) {
+    *place = child;
+  } else {
+    mChildren.insert(place, child);
   }
-  mChildren.insert(child);
 }
 
 void InotifyTree::InotifyNode::setParent(InotifyNode *newParent) {
@@ -3480,14 +3547,14 @@ std::string InotifyTree::InotifyNode::createFullPath(const std::string &parentPa
 }
 
 InotifyTree::InotifyNode *InotifyTree::InotifyNode::pullChild(std::string name) {
-  auto child = mChildren.find(name);
-  if (child == mChildren.end()) {
+  auto place = childPlace(name);
+  if (place == mChildren.end() || (*place)->mName != name) {
     return NULL;
   }
 
-  InotifyNode *node = *child;
+  InotifyNode *node = *place;
   node->setParent(NULL);
-  mChildren.erase(child);
+  eraseChild(place);
   return node;
 }
 

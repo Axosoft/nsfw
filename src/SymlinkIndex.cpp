@@ -1,13 +1,18 @@
 #include "../includes/SymlinkIndex.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <iterator>
+#include <string_view>
 #include <system_error>
 
 #include "../includes/FilterPaths.h"
 
 #if defined(_WIN32)
 #include <Windows.h>
+#endif
+#if defined(__linux__)
+#include <sys/stat.h>
 #endif
 
 #pragma unmanaged
@@ -158,6 +163,13 @@ void SymlinkIndex::setExcludedPaths(const std::vector<std::string> &excludedPath
   mExcludedKeys.swap(keys);
 }
 
+void SymlinkIndex::clearLinks() {
+  std::lock_guard<std::mutex> lock(mMutex);
+  mThrough.clear();
+  mLinks.clear();
+  mTreeDirectoryLinks = 0;
+}
+
 void SymlinkIndex::setReportedDirectory(ReportedDirectory reportedDirectory) {
   std::lock_guard<std::mutex> lock(mMutex);
   mReportedDirectory = std::move(reportedDirectory);
@@ -207,34 +219,35 @@ void SymlinkIndex::eventHappened(Change change, bool renamed, const std::string 
   if (renamed) {
     sameEntry = toKey == fromKey;
     // Taken first, since the keys can be the same.
-    const std::vector<Link> movedLinks = takeLinksAtOrBelow(fromKey);
+    const std::vector<Links::node_type> movedLinks = takeLinksAtOrBelow(fromKey);
     takeLinksAtOrBelow(toKey);
-    for (const Link &link : movedLinks) {
-      const std::string path = nativeJoin(link.directory, link.name);
+    for (const Links::node_type &moving : movedLinks) {
+      const Link &link = moving.mapped();
+      const std::string &path = pathOf(moving.key(), link);
       // What follows the moved path, measured on keys, which can be spelled otherwise than the event's path.
-      const size_t suffix = (std::min)(link.key.size() - fromKey.size(), path.size());
+      const size_t suffix = (std::min)(moving.key().size() - fromKey.size(), path.size());
       const std::string newPath = toEntry + path.substr(path.size() - suffix);
       const size_t separator = newPath.rfind(SEPARATOR);
       const std::string key = addLink(newPath.substr(0, separator), newPath.substr(separator + 1));
-      moved.insert(key);
+      if (!key.empty()) moved.insert(key);
       // Where it still leads, what was reported still holds.
       auto added = mLinks.find(key);
       if (added != mLinks.end() && added->second.chain.back() == link.chain.back()) added->second.shown = link.shown;
     }
     if (mLinks.count(toKey) == 0) {
-      moved.insert(addLink(toDirectory, toName));
+      if (std::string key = addLink(toDirectory, toName); !key.empty()) moved.insert(std::move(key));
     }
     if (!sameEntry) linksThrough(toKey, toExact, toBelow);
   } else if (change == Change::DELETED) {
     takeLinksAtOrBelow(fromKey);
 #if defined(__APPLE__)
     // FSEvents tells what is still there by following symlinks: a dangling one can be reported as deleted.
-    moved.insert(addLink(fromDirectory, fromName));
+    if (std::string key = addLink(fromDirectory, fromName); !key.empty()) moved.insert(std::move(key));
 #endif
   } else if (mayBeNew) {
     // Nothing is below a new entry yet: what was there went away unseen, while excluded say.
     if (change == Change::CREATED) takeLinksAtOrBelow(fromKey);
-    moved.insert(addLink(fromDirectory, fromName));
+    if (std::string key = addLink(fromDirectory, fromName); !key.empty()) moved.insert(std::move(key));
   }
   if (!sameEntry) linksThrough(fromKey, fromExact, fromBelow);
 
@@ -287,22 +300,23 @@ void SymlinkIndex::reconcile(const std::string &key, const std::set<std::string>
     if (skipped.count(linkKey) > 0) continue;
     auto found = mLinks.find(linkKey);
     if (found == mLinks.end()) continue;
-    Link &link = found->second;
+    Entry &entry = *found;
+    Link &link = entry.second;
     const std::string oldTarget = link.chain.back();
-    const bool wasReported = reported(link);
+    const bool wasReported = reported(entry);
     bool present = false;
-    if (!resolve(link, present)) {
-      removeLink(linkKey);
+    if (!resolve(entry, present)) {
+      mLinks.erase(found);
       continue;
     }
-    const bool isReported = reported(link);
+    const bool isReported = reported(entry);
     // A removal is of what it led to before, a creation of what it leads to now.
     const bool atTarget = exact.count(linkKey) > 0 &&
       (change == Change::DELETED ? oldTarget : link.chain.back()) == key;
     const bool above = exact.count(linkKey) == 0;
     auto show = [&](Change shown) {
       link.shown = shown != Change::DELETED;
-      if (shown == Change::DELETED ? wasReported : isReported) emit(shown, link, derived);
+      if (shown == Change::DELETED ? wasReported : isReported) emit(shown, entry, derived);
     };
 
     if (change == Change::DELETED) {
@@ -337,11 +351,12 @@ std::string SymlinkIndex::keyOf(const std::string &path) const {
 // which the watcher may report that directory's paths through: symlinks lead to real paths, and the path stays the
 // same whichever way the watcher reports it. Looked up only below such a symlink.
 std::string SymlinkIndex::physical(const std::string &path) const {
-  if (!mThroughDirectoryLinks || mTreeDirectoryLinks.empty()) return path;
+  if (!mThroughDirectoryLinks || mTreeDirectoryLinks == 0) return path;
   const std::string key = keyOf(path);
   bool aliased = false;
   for (size_t slash = key.find('/', 1); slash != std::string::npos && !aliased; slash = key.find('/', slash + 1)) {
-    aliased = mTreeDirectoryLinks.count(key.substr(0, slash)) > 0;
+    const auto link = mLinks.find(std::string_view(key).substr(0, slash));
+    aliased = link != mLinks.end() && link->second.treeDirectory;
   }
   return aliased ? fromGeneric(spelled(realParent(toPath(path)))) : path;
 }
@@ -380,67 +395,63 @@ bool SymlinkIndex::isExcludedKey(const std::string &key) const {
   return false;
 }
 
-bool SymlinkIndex::reported(const Link &link) const {
-  return link.followed && !isExcludedKey(keyOf(nativeJoin(link.directory, link.name))) &&
-    !isExcludedKey(link.chain.back());
+// One string for the two where they are the same, as on a case-sensitive filesystem with '/' for a separator.
+const std::string &SymlinkIndex::pathOf(const std::string &key, const Link &link) {
+  return link.path.empty() ? key : link.path;
+}
+
+bool SymlinkIndex::reported(const Entry &entry) const {
+  return entry.second.followed && !isExcludedKey(entry.first) && !isExcludedKey(entry.second.chain.back());
 }
 
 // Returns its key, empty if it isn't a symlink.
 std::string SymlinkIndex::addLink(const std::string &directory, const std::string &name) {
   const std::string path = physical(nativeJoin(directory, name));
-  const size_t separator = path.rfind(SEPARATOR);
   const std::string key = keyOf(path);
   auto found = mLinks.find(key);
-  if (found != mLinks.end()) {
-    // Found again: it may lead elsewhere now. Where it still leads, it is as its events left it, which a lookup now
-    // can't tell apart from a change whose event is still queued.
+  bool present = false;
+  if (found == mLinks.end()) {
+    Link link;
+    if (!follow(path, link, present)) return std::string();
+    link.path = path == key ? std::string() : path;
+    link.shown = present;
+    index(*mLinks.emplace(key, std::move(link)).first);
+  } else {
+    // Preserve what the events reported if the link still leads to the same target.
     Link &link = found->second;
     const std::string target = link.chain.back();
-    link.directory = path.substr(0, separator);
-    link.name = path.substr(separator + 1);
-    bool present = false;
-    if (!resolve(link, present)) {
-      removeLink(key);
+    link.path = path == key ? std::string() : path;
+    if (!resolve(*found, present)) {
+      mLinks.erase(found);
       return std::string();
     }
     if (link.chain.back() != target) link.shown = present;
-    return key;
   }
-  Link link;
-  link.key = key;
-  link.directory = path.substr(0, separator);
-  link.name = path.substr(separator + 1);
-  bool present = false;
-  if (!resolve(link, present)) return std::string();
-  link.shown = present;
-  mLinks.emplace(key, std::move(link));
   return key;
 }
 
-void SymlinkIndex::removeLink(const std::string &key) {
-  auto found = mLinks.find(key);
-  if (found == mLinks.end()) return;
-  unindex(found->second);
-  mLinks.erase(found);
-}
-
-// Follows link again from what is on disk now. False if it isn't a symlink anymore. present: what it leads to exists.
-bool SymlinkIndex::resolve(Link &link, bool &present) {
-  const std::string path = nativeJoin(link.directory, link.name);
-  unindex(link);
+// Follows the symlink of entry again from what is on disk now. False if it isn't a symlink anymore, which leaves it
+// out of the index. present: what it leads to exists.
+bool SymlinkIndex::resolve(Entry &entry, bool &present) {
+  Link &link = entry.second;
+  unindex(entry);
   link.chain.clear();
   link.followed = false;
-  present = false;
-  link.treeDirectory = false;
-  link.targetDirectory.clear();
-  link.targetName.clear();
+  link.target.clear();
   link.through.clear();
 
+  if (!follow(pathOf(entry.first, link), link, present)) return false;
+  index(entry);
+  return true;
+}
+
+bool SymlinkIndex::follow(const std::string &path, Link &link, bool &present) const {
   fs::path current = toPath(path);
   bool ended = false;
   bool isDirectory = false;
   std::string target;
-  for (int hop = 0; hop <= MAX_HOPS && !ended; ++hop) {
+  present = false;
+  for (int hop = 0; hop <= MAX_HOPS; ++hop) {
     std::error_code error;
     const fs::file_status status = fs::symlink_status(current, error);
     const bool isLink = !error && fs::is_symlink(status);
@@ -452,76 +463,134 @@ bool SymlinkIndex::resolve(Link &link, bool &present) {
     }
     if (!isLink) {
       present = !error && fs::exists(status);
-      // Following it: a junction isn't a symlink, but leads to a directory too.
+#if defined(__linux__)
+      isDirectory = present && fs::is_directory(status);
+#else
+      // A Windows junction isn't a symlink, but still leads to a directory.
       isDirectory = present && fs::is_directory(current, error);
+#endif
       ended = true;
       break;
     }
     const fs::path next = fs::read_symlink(current, error);
     if (error) break;
     const fs::path written = next.is_absolute() ? next : current.parent_path() / next;
-    current = realParent(written);
-    dependOnLinksIn(written, link);
+    current = resolveTarget(written, link);
   }
-  if (link.chain.empty()) {
-    // It couldn't be read: as good as gone.
-    return false;
-  }
-
+  if (link.chain.empty()) return false;
   if (ended && isDirectory) {
     link.treeDirectory = isBelowKey(link.chain.back(), mWatchedKey);
-  } else if (ended) {
-    const std::string targetKey = link.chain.back();
-    if (isBelowKey(targetKey, mWatchedKey)) {
-      const size_t slash = target.rfind('/');
-      link.targetDirectory = fromGeneric(target.substr(0, slash));
-      link.targetName = target.substr(slash + 1);
-      link.followed = true;
-    }
+  } else if (ended && isBelowKey(link.chain.back(), mWatchedKey)) {
+    link.target = std::move(target);
+    link.followed = true;
   }
-  index(link);
+  // Each path once: the index only tells which symlinks a path is in.
+  std::sort(link.through.begin(), link.through.end());
+  link.through.erase(std::unique(link.through.begin(), link.through.end()), link.through.end());
+  link.through.erase(std::remove_if(link.through.begin(), link.through.end(), [&link](const std::string &key) {
+    return std::find(link.chain.begin(), link.chain.end(), key) != link.chain.end();
+  }), link.through.end());
+  link.through.shrink_to_fit();
+  link.chain.shrink_to_fit();
   return true;
 }
 
 // The real path a symlink leads to hides the symlinks to directories written in it, which retargeting or removing
 // changes where it leads too. Below the path as written, which events through it are spelled like; and each symlink in
 // it by its own real path, for one written through another.
-void SymlinkIndex::dependOnLinksIn(const fs::path &written, Link &link) const {
-  const std::string lexical = comparable(spelled(written.lexically_normal()), mCaseSensitive);
+fs::path SymlinkIndex::resolveTarget(const fs::path &written, Link &link) const {
+  const fs::path normal = written.lexically_normal();
+  const std::string lexical = comparable(spelled(normal), mCaseSensitive);
   if (isBelowKey(lexical, mWatchedKey)) link.through.push_back(lexical);
-  // Upwards from the directory it is written in, by parent_path(), which handles every spelling of a root.
+  auto addDependency = [&](const fs::path &prefix) {
+    // Looked up at its real path: Windows doesn't always identify a symlink through another symlink.
+    const fs::path real = realParent(prefix);
+    std::error_code error;
+    if (!fs::is_symlink(fs::symlink_status(real, error))) return;
+    const std::string key = comparable(spelled(real), mCaseSensitive);
+    if (isBelowKey(key, mWatchedKey) && key != lexical) link.through.push_back(key);
+  };
+
+#if defined(__linux__)
+  const std::string &path = written.native();
+  if (mCaseSensitive && mWatchedPath == mWatchedKey && written.is_absolute() &&
+      path.find("//") == std::string::npos) {
+    // Probe the written prefixes in place. Usually there is no symlink to resolve for a dependency.
+    const size_t lastSlash = path.rfind('/');
+    std::string prefix = path.substr(0, lastSlash);
+    const std::string_view leaf = std::string_view(path).substr(lastSlash + 1);
+    bool plain = !leaf.empty() && leaf != "." && leaf != "..";
+    bool checkedDirectory = false;
+    while (!prefix.empty()) {
+      const size_t slash = prefix.rfind('/');
+      const std::string_view name = std::string_view(prefix).substr(slash + 1);
+      if (name == "." || name == "..") {
+        // A probe of a directory alone does not establish permission to traverse a trailing dot component.
+        if (prefix.size() == lastSlash) plain = false;
+      } else {
+        if (prefix == mRealWatchedKey ||
+            !(isBelowKey(prefix, mRealWatchedKey) || isBelowKey(prefix, mWatchedKey))) break;
+        struct stat status;
+        const bool found = lstat(prefix.c_str(), &status) == 0;
+        if (found && S_ISDIR(status.st_mode)) {
+          checkedDirectory = true;
+        } else {
+          plain = false;
+        }
+        // A failed lookup may still resolve through a missing component followed by "..".
+        if (!found || S_ISLNK(status.st_mode)) addDependency(prefix);
+      }
+      prefix.resize(slash);
+    }
+
+    if (plain && checkedDirectory && !prefix.empty()) {
+      std::error_code error;
+      const fs::path base = fs::canonical(prefix, error);
+      if (!error) {
+        // The remaining path was already checked for symlinks.
+        if (base.native() == prefix) return normal;
+        return (base / path.substr(prefix.size() + 1)).lexically_normal();
+      }
+    }
+    return realParent(written);
+  }
+#endif
+
+  const fs::path current = realParent(written);
   for (fs::path prefix = written.parent_path(); !prefix.empty(); prefix = prefix.parent_path()) {
     const fs::path name = prefix.filename();
     if (name.empty() || prefix == prefix.parent_path()) break;
     if (name == "." || name == "..") continue;
-    // Only in the tree, where events can come from.
     if (!isBelowKey(comparable(spelled(prefix), mCaseSensitive), mWatchedKey)) break;
-    // Looked up at its real path: through another symlink to a directory, Windows doesn't always tell it is one.
-    const fs::path real = realParent(prefix);
-    std::error_code error;
-    if (!fs::is_symlink(fs::symlink_status(real, error))) continue;
-    const std::string key = comparable(spelled(real), mCaseSensitive);
-    if (isBelowKey(key, mWatchedKey) && key != lexical) link.through.push_back(key);
+    addDependency(prefix);
   }
+  return current;
 }
 
-void SymlinkIndex::index(const Link &link) {
-  if (link.treeDirectory) mTreeDirectoryLinks.insert(link.key);
-  for (const std::string &path : link.chain) {
-    mThrough[path].insert(link.key);
-  }
-  for (const std::string &path : link.through) {
-    mThrough[path].insert(link.key);
-  }
+void SymlinkIndex::index(const Entry &entry) {
+  const Link &link = entry.second;
+  if (link.treeDirectory) ++mTreeDirectoryLinks;
+  auto add = [this, &entry](const std::string &path) {
+    std::vector<const Entry *> &links = mThrough[path];
+    const auto place = std::lower_bound(links.begin(), links.end(), &entry, std::less<const Entry *>());
+    if (place == links.end() || *place != &entry) links.insert(place, &entry);
+  };
+  for (const std::string &path : link.chain) add(path);
+  for (const std::string &path : link.through) add(path);
 }
 
-void SymlinkIndex::unindex(const Link &link) {
-  if (link.treeDirectory) mTreeDirectoryLinks.erase(link.key);
-  auto drop = [this, &link](const std::string &path) {
+// It no longer leads to a directory in the tree as far as physical() is told, until it is resolved again.
+void SymlinkIndex::unindex(Entry &entry) {
+  Link &link = entry.second;
+  if (link.treeDirectory) --mTreeDirectoryLinks;
+  link.treeDirectory = false;
+  auto drop = [this, &entry](const std::string &path) {
     auto found = mThrough.find(path);
     if (found == mThrough.end()) return;
-    found->second.erase(link.key);
-    if (found->second.empty()) mThrough.erase(found);
+    std::vector<const Entry *> &links = found->second;
+    const auto place = std::lower_bound(links.begin(), links.end(), &entry, std::less<const Entry *>());
+    if (place != links.end() && *place == &entry) links.erase(place);
+    if (links.empty()) mThrough.erase(found);
   };
   for (const std::string &path : link.chain) drop(path);
   for (const std::string &path : link.through) drop(path);
@@ -530,38 +599,46 @@ void SymlinkIndex::unindex(const Link &link) {
 void SymlinkIndex::linksThrough(const std::string &key, std::set<std::string> &exact,
   std::set<std::string> &below) const {
   auto found = mThrough.find(key);
-  if (found != mThrough.end()) exact.insert(found->second.begin(), found->second.end());
+  if (found != mThrough.end()) {
+    for (const Entry *entry : found->second) exact.insert(entry->first);
+  }
   const std::string prefix = key.back() == '/' ? key : key + "/";
   for (auto i = mThrough.lower_bound(prefix); i != mThrough.end() && i->first.compare(0, prefix.size(), prefix) == 0;
     ++i) {
-    below.insert(i->second.begin(), i->second.end());
+    for (const Entry *entry : i->second) below.insert(entry->first);
   }
 }
 
 // Removes the symlink at key and the ones below it, and returns them.
-std::vector<SymlinkIndex::Link> SymlinkIndex::takeLinksAtOrBelow(const std::string &key) {
-  std::vector<std::string> keys;
-  if (mLinks.count(key) > 0) keys.push_back(key);
+std::vector<SymlinkIndex::Links::node_type> SymlinkIndex::takeLinksAtOrBelow(const std::string &key) {
+  std::vector<Links::node_type> links;
+  auto take = [&](Links::iterator entry) {
+    unindex(*entry);
+    links.push_back(mLinks.extract(entry));
+  };
+  auto found = mLinks.find(key);
+  if (found != mLinks.end()) take(found);
   const std::string prefix = key.back() == '/' ? key : key + "/";
-  for (auto i = mLinks.lower_bound(prefix); i != mLinks.end() && i->first.compare(0, prefix.size(), prefix) == 0;
-    ++i) {
-    keys.push_back(i->first);
-  }
-  std::vector<Link> links;
-  for (const std::string &linkKey : keys) {
-    auto found = mLinks.find(linkKey);
-    unindex(found->second);
-    links.push_back(std::move(found->second));
-    mLinks.erase(found);
+  for (auto i = mLinks.lower_bound(prefix); i != mLinks.end() && i->first.compare(0, prefix.size(), prefix) == 0;) {
+    take(i++);
   }
   return links;
 }
 
 // Under the path the watcher reports the symlink's own events under, which can be through a symlink to its directory,
 // and change when that symlink does: looked up now, at the event's place in the stream.
-void SymlinkIndex::emit(Change change, const Link &link, std::vector<Derived> &derived) const {
+void SymlinkIndex::emit(Change change, const Entry &entry, std::vector<Derived> &derived) const {
+  const Link &link = entry.second;
+  const std::string &path = pathOf(entry.first, link);
+  const size_t separator = path.rfind(SEPARATOR);
+  const std::string linkDirectory = path.substr(0, separator);
+  const std::string name = path.substr(separator + 1);
   std::string directory;
-  if (!mReportedDirectory || !mReportedDirectory(link.directory, directory)) directory = link.directory;
-  if (directory != link.directory && isExcludedKey(keyOf(nativeJoin(directory, link.name)))) return;
-  derived.push_back({ change, directory, link.name, link.targetDirectory, link.targetName });
+  if (!mReportedDirectory || !mReportedDirectory(linkDirectory, directory)) directory = linkDirectory;
+  if (directory != linkDirectory && isExcludedKey(keyOf(nativeJoin(directory, name)))) return;
+  // No file to tell of once it is no longer followed.
+  const size_t slash = link.target.rfind('/');
+  derived.push_back({ change, directory, name,
+    link.followed ? fromGeneric(link.target.substr(0, slash)) : std::string(),
+    link.followed ? link.target.substr(slash + 1) : std::string() });
 }

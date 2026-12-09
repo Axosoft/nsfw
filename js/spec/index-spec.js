@@ -2844,6 +2844,149 @@ describe('Node Sentinel File Watcher', function() {
       }
     });
 
+    it('keeps only the excluded Linux root watch and silently restores its changed descendants', async function(t) {
+      if (process.platform !== 'linux') return t.skip();
+      const root = path.join(workDir, 'test4');
+      const nested = path.join(root, 'folder4');
+      const manual = path.join(root, 'manual');
+      const active = path.join(nested, 'active');
+      const ignored = path.join(nested, 'ignored');
+      const ignoreFile = path.join(nested, '.gitignore');
+      const repositoryRules = path.join(nested, 'repository.rules');
+      const globalRules = path.join(nested, 'global.rules');
+      const external = path.join(workDir, 'test5');
+      const replacedLink = path.join(root, 'old-link');
+      const restoredLink = path.join(root, 'a-link');
+      const fileTarget = path.join(root, 'testing4.file');
+      const oldFileLink = path.join(root, 'old-file-link');
+      const newFileLink = path.join(root, 'new-file-link');
+      const moved = path.join(root, 'z-moved');
+      await execFile('git', ['init', '-q', '--separate-git-dir', path.join(workDir, 'git-dir'), root]);
+      await Promise.all([fsp.mkdir(manual), fsp.mkdir(active), fsp.mkdir(ignored)]);
+      await fsp.writeFile(ignoreFile, '/active/\n');
+      await fsp.writeFile(repositoryRules, 'unused.file\n');
+      await fsp.writeFile(globalRules, 'unused.global\n');
+      await fsp.symlink(path.join(external, 'folder5'), replacedLink, 'dir');
+      await fsp.symlink(fileTarget, oldFileLink);
+
+      const baseline = countInotifyWatches();
+      const actual = recordEvents();
+      const watch = await nsfw(root, actual.callback, {
+        debounceMS, excludedPaths: [root], respectGitignore: true,
+        gitignoreConfig: { infoExcludePath: repositoryRules, excludesFilePath: globalRules }
+      });
+      try {
+        await watch.start();
+        await watchCountReaches(baseline + 1);
+        await watch.updateExcludedPaths([manual]);
+        assert.strictEqual(countInotifyWatches(), baseline + 4);
+        await watch.updateExcludedPaths([root]);
+        await watchCountReaches(baseline + 1);
+
+        await fsp.mkdir(path.join(root, 'to-move', 'deep'), { recursive: true });
+        await fsp.rename(path.join(root, 'to-move'), moved);
+        await fsp.symlink(moved, restoredLink, 'dir');
+        await fsp.unlink(replacedLink);
+        await fsp.symlink(path.join(external, 'folder5'), path.join(root, 'new-link'), 'dir');
+        await fsp.rename(oldFileLink, newFileLink);
+        await fsp.writeFile(ignoreFile, '/ignored/\n');
+        await fsp.writeFile(repositoryRules, '/manual/\n');
+        await fsp.writeFile(globalRules, '/needs-reload-*.file\n');
+        await fsp.writeFile(path.join(moved, 'deep', 'muted.file'), 'Muted');
+        await watch.updateExcludedPaths([root, manual]);
+        await watchCountReaches(baseline + 1);
+        await watch.updateExcludedPaths([]);
+        assert.strictEqual(countInotifyWatches(), baseline + 6);
+
+        await expectReported(actual, active, 'after-unexclude.file');
+        await expectReported(actual, path.join(root, 'new-link'), 'target.file');
+        await actual.observe(newFileLink, nsfw.actions.MODIFIED, () => fsp.appendFile(fileTarget, 'Changed'));
+        assert.deepStrictEqual(eventsNamed(actual.events, 'old-file-link'), []);
+        await expectReported(actual, path.join(restoredLink, 'deep'), 'through-alias.file');
+        await actual.observe(restoredLink, nsfw.actions.DELETED, () => fsp.unlink(restoredLink));
+        await expectReported(actual, path.join(moved, 'deep'), 'through-own-path.file');
+        await expectReported(actual, root, 'needs-reload-before.file');
+        await watch.reloadGitignore();
+        await Promise.all([
+          fsp.writeFile(path.join(ignored, 'ignored-after.file'), 'Ignored'),
+          fsp.writeFile(path.join(manual, 'ignored-by-repository.file'), 'Ignored'),
+          fsp.writeFile(path.join(root, 'needs-reload-after.file'), 'Ignored')
+        ]);
+        await markerBarrier(root, actual)();
+        assert.deepStrictEqual(eventsNamed(actual.events, 'muted.file'), []);
+        assert.deepStrictEqual(eventsNamed(actual.events, 'ignored-after.file'), []);
+        assert.deepStrictEqual(eventsNamed(actual.events, 'ignored-by-repository.file'), []);
+        assert.deepStrictEqual(eventsNamed(actual.events, 'needs-reload-after.file'), []);
+        assert.ok(!actual.events.some(event => [event.file, event.oldFile, event.newFile].includes('to-move')));
+
+        await watch.updateExcludedPaths([root]);
+        await watch.updateExcludedPaths([]);
+        await expectReported(actual, path.join(moved, 'deep'), 'after-rapid-restore.file');
+      } finally {
+        await watch.stop();
+      }
+    });
+
+    for (const configured of [false, true]) {
+      it(`keeps ${configured ? 'configured' : 'default'} repository rules cached while their parent stays excluded`,
+        async function(t) {
+          if (process.platform !== 'linux') return t.skip();
+          const root = path.join(workDir, 'test4');
+          await execFile('git', ['init', '-q', root]);
+          const ruleDirectory = configured ? path.join(root, 'rules') : path.join(root, '.git', 'info');
+          const ruleFile = path.join(ruleDirectory, 'exclude');
+          await mkdirp(ruleDirectory);
+          await fsp.writeFile(ruleFile, '');
+          const excludedPaths = configured ? [ruleDirectory] : [];
+          const actual = recordEvents();
+          const watch = await nsfw(root, actual.callback, {
+            debounceMS, excludedPaths, respectGitignore: true,
+            excludedPatterns: configured ? [] : ['/.git/'],
+            gitignoreConfig: { ...(configured ? { infoExcludePath: ruleFile } : {}), excludesFilePath: null }
+          });
+          try {
+            await watch.start();
+            await watch.updateExcludedPaths([root, ...excludedPaths]);
+            await fsp.writeFile(ruleFile, '/repository-*.file\n');
+            await watch.updateExcludedPaths(excludedPaths);
+            await expectReported(actual, root, 'repository-before-reload.file');
+            await watch.reloadGitignore();
+            await fsp.writeFile(path.join(root, 'repository-after-reload.file'), 'Ignored');
+            await markerBarrier(root, actual)();
+            assert.deepStrictEqual(eventsNamed(actual.events, 'repository-after-reload.file'), []);
+          } finally {
+            await watch.stop();
+          }
+        });
+    }
+
+    it('detects replacement of a Linux root watched through a symlink while excluded', async function(t) {
+      if (process.platform !== 'linux') return t.skip();
+      const target = path.join(workDir, 'test4');
+      const root = path.join(workDir, 'watch-root');
+      await fsp.symlink(target, root, 'dir');
+      const actual = recordEvents();
+      const errors = [];
+      const baseline = countInotifyWatches();
+      const watch = await nsfw(root, actual.callback, {
+        debounceMS, excludedPaths: [target], errorCallback: (_, details) => errors.push(details)
+      });
+      try {
+        await watch.start();
+        await watchCountReaches(baseline + 1);
+        await watch.updateExcludedPaths([]);
+        await expectReported(actual, path.join(root, 'folder4'));
+        await watch.updateExcludedPaths([root]);
+        await watchCountReaches(baseline + 1);
+        await fsp.rename(target, path.join(workDir, 'moved-root'));
+        await fsp.mkdir(target);
+        await waitUntil(() => errors.length > 0, { message: 'No error after replacing the excluded root' });
+        assert.deepStrictEqual(errors, [{ reason: 'root-changed' }]);
+      } finally {
+        if (errors.length === 0) await watch.stop();
+      }
+    });
+
     it('excludes the watched file itself, including deletion and recreation', async function() {
       const filePath = path.join(workDir, 'test0', 'testing0.file');
       const actual = recordEvents();

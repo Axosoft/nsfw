@@ -2452,27 +2452,41 @@ describe('Node Sentinel File Watcher', function() {
 
     it('reports the first events at once and an error without waiting out debounceMS', async function() {
       const inPath = path.join(workDir, 'test4');
-      // The longest allowed, so half of it is a bound no slow runner reaches while it still tells a delivery that
-      // waited out the debounce: on a loaded macOS x64 runner the first event once took more than 5 s.
+      if (process.platform === 'darwin') {
+        // FSEvents can assign IDs to fixture writes after the watcher takes its starting event ID.
+        // Seeing a later marker first keeps those writes from consuming the timed watcher's first batch.
+        const setupEvents = [];
+        const setupWatch = await nsfw(workDir, batch => setupEvents.push(...batch), { debounceMS: DEBOUNCE });
+        await setupWatch.start();
+        try {
+          await barrier(setupEvents, workDir);
+        } finally {
+          await setupWatch.stop();
+        }
+      }
+
+      // Half of the longest allowed debounce leaves room for a slow runner while catching a full debounce wait.
       const debounceMS = 60000;
-      const events = [];
+      let firstBatch;
       let error = null;
-      let watch = await nsfw(inPath, batch => events.push(...batch), {
+      const watch = await nsfw(inPath, batch => { firstBatch ??= batch; }, {
         debounceMS,
         errorCallback(err) { error = err; }
       });
       try {
         await watch.start();
         await fsp.writeFile(path.join(inPath, 'first.file'), 'First');
-        await waitUntil(() => events.some(event => event.file === 'first.file'),
-          { timeout: debounceMS / 2, message: 'The first event waited for debounceMS' });
-        // A delivery just happened: whatever comes next waits until debounceMS after it, except an error.
+        await waitUntil(() => firstBatch !== undefined || error !== null,
+          { timeout: debounceMS / 2, message: 'No first batch before the debounce deadline' });
+        assert.ifError(error);
+        assert.ok(firstBatch.some(event => event.file === 'first.file'),
+          `No first.file in the first batch: ${JSON.stringify(firstBatch)}`);
+        // Renaming the root during the quiet period should still report an error immediately.
         await fsp.rename(inPath, path.join(workDir, 'test4_renamed'));
         await waitUntil(() => error !== null, { timeout: debounceMS / 2, message: 'The error waited for debounceMS' });
         assert.equal(error.message, 'Service shutdown: root path changed (renamed or deleted)');
       } finally {
         await watch.stop().catch(() => {});
-        watch = null;
       }
     });
 

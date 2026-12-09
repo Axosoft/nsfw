@@ -1,7 +1,7 @@
 /* eslint-disable no-console */
-// Waits until another job of this workflow run uploads an artifact. The test jobs start with the prebuild jobs, wait
-// for the binary of their own platform only before the normal suite, and for the Pack job's package just before
-// installing it. Fails as soon as the job that uploads it finishes without it, instead of waiting out the timeout.
+// Waits until another job of this workflow run uploads an artifact: the test jobs start with the prebuild jobs and
+// wait for the binary of their own platform only before the normal suite. Fails as soon as the job that uploads it
+// finishes without it, instead of waiting out the timeout.
 // Usage: node js/scripts/wait-for-artifact.js <artifact> <job>
 // Needs GITHUB_TOKEN with actions: read, and the variables GitHub Actions sets.
 const [artifact, job] = process.argv.slice(2);

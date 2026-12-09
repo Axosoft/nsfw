@@ -96,7 +96,7 @@ jobs:
   tests:
     needs: prepare
     uses: ./.github/workflows/tests.yaml
-    # tests.yaml lists the run's artifacts to wait for the package; a called workflow gets no more than this.
+    # tests.yaml lists the run's artifacts to wait for each platform's binary; a called workflow gets no more than this.
     permissions:
       contents: read
       actions: read

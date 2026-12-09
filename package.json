@@ -41,7 +41,7 @@
   "devDependencies": {
     "@stylistic/eslint-plugin": "^6.0.1",
     "@types/node": "^22.20.5",
-    "node-gyp": "^13.1.0",
+    "node-gyp": "^13.2.0",
     "oxlint": "^1.95.0",
     "prebuildify": "^6.0.1",
     "typescript": "~7.0.2"

@@ -1,9 +1,9 @@
-const { afterEach, beforeEach, describe } = require('node:test');
+const { describe } = require('node:test');
 const assert = require('assert');
 const fsp = require('fs/promises');
 const path = require('path');
 
-const { WORKDIR: workDir, it, mkdirp, remove, waitForEvent, waitUntil } = require('./common');
+const { WORKDIR: workDir, afterEach, beforeEach, it, mkdirp, remove, waitForEvent, waitUntil } = require('./common');
 
 const nsfw = require('../dist');
 

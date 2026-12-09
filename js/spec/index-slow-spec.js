@@ -1,11 +1,12 @@
-const { after, afterEach, beforeEach, describe } = require('node:test');
+const { describe } = require('node:test');
 const assert = require('assert');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 
 const {
-  DEBOUNCE, WORKDIR: workDir, countInotifyWatches, eventually, it, mkdirp, readDescriptors, remove, sleep
+  DEBOUNCE, WORKDIR: workDir, after, afterEach, beforeEach, countInotifyWatches, eventually, it, mkdirp,
+  readDescriptors, remove, sleep
 } = require('./common');
 
 const nsfw = require('../dist');

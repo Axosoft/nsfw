@@ -1,9 +1,11 @@
-const { afterEach, beforeEach, describe } = require('node:test');
+const { describe } = require('node:test');
 const assert = require('assert');
 const fsp = require('fs/promises');
 const path = require('path');
 
-const { WORKDIR: workDir, barrier, it, remove, untilNextSecond, waitForEvent } = require('./common');
+const {
+  WORKDIR: workDir, afterEach, barrier, beforeEach, it, remove, untilNextSecond, waitForEvent
+} = require('./common');
 
 const nsfw = require('../dist');
 
@@ -504,17 +506,26 @@ describe('Symlinked files', function() {
     await waitForEvent(events, event => event.directory === directory && event.file === 'inner.file',
       'change of inner.file');
     await barrier(events, inPath);
-    // As the target is reported, which FSEvents can merge into modifications, each once and after the target's.
-    const actions = list => list.map(event => event.action).filter((action, index, all) =>
-      action !== all[index - 1]);
+    // As the target is reported, each once and after the target's. FSEvents can merge the removal and the creation
+    // into a modification, and then report the creation again on its own, which the symlink, shown already, doesn't
+    // repeat: there only whether the target is there, and when that last changed, has to match.
     const target = events.filter(event => event.directory === directory && event.file === 'inner.file');
-    assert.deepStrictEqual(actions(reportedUnder('link')), actions(target), JSON.stringify(events));
+    const link = reportedUnder('link');
+    const runs = (list, of) => list.map(of).filter((value, index, all) => value !== all[index - 1]);
+    // The index in events of the target's event that its last run of reports starts with.
+    const lastRunStart = of => {
+      const values = target.map(of);
+      let start = values.length - 1;
+      while (start > 0 && values[start - 1] === values[start]) start--;
+      return events.indexOf(target[start]);
+    };
+    const of = process.platform === 'darwin' ? event => event.action !== DELETED : event => event.action;
+    assert.deepStrictEqual(runs(link, of), runs(target, of), JSON.stringify(events));
     if (process.platform !== 'darwin') {
-      assert.deepStrictEqual(actions(reportedUnder('link')).filter(action => action !== MODIFIED), [DELETED, CREATED],
+      assert.deepStrictEqual(runs(link, of).filter(action => action !== MODIFIED), [DELETED, CREATED],
         JSON.stringify(events));
     }
-    const order = events.map(event => event.file);
-    assert.ok(order.lastIndexOf('inner.file') < order.lastIndexOf('link'), JSON.stringify(events));
+    assert.ok(link.length > 0 && lastRunStart(of) < events.lastIndexOf(link[link.length - 1]), JSON.stringify(events));
     assertSymlinkKind('link');
   });
 

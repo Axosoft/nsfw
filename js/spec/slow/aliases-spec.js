@@ -1,10 +1,12 @@
-const { beforeEach, describe } = require('node:test');
+const { describe } = require('node:test');
 const assert = require('assert');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const nsfw = require('../../dist');
-const { WORKDIR: workDir, countInotifyWatches, it, mkdirp, outputFile, remove, sleep } = require('../common');
+const {
+  WORKDIR: workDir, beforeEach, countInotifyWatches, it, mkdirp, outputFile, remove, sleep
+} = require('../common');
 const fixture = require('./fixture');
 
 describe('inotify aliases (slow)', { skip: process.platform !== 'linux' }, function() {

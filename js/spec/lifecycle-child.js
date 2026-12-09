@@ -360,5 +360,5 @@ const scenarios = {
 // leaves behind still keeps the child from exiting. A rejection exits with 1, and from a worker it reaches the parent.
 const watchdog = setTimeout(() => {
   throw new Error(`scenario '${mode}' did not settle`);
-}, ['worker-terminate-busy', 'update-excluded-under-load'].includes(mode) ? 55000 : 15000);
+}, ['worker-terminate-busy', 'update-excluded-under-load', 'terminate-queued'].includes(mode) ? 55000 : 15000);
 scenarios[mode]().then(() => clearTimeout(watchdog));

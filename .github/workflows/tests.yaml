@@ -188,7 +188,10 @@ jobs:
         node: [26]
         arch: [x64, arm64]
     runs-on: ${{ matrix.arch == 'x64' && 'macos-26-intel' || 'macos-26' }}
-    timeout-minutes: 30
+    # The Intel runner takes about twice as long as the others, so it gets more room before a slow run is cancelled. A
+    # hang still fails sooner, by the name of its test: the specs bound every test and hook. release.yaml runs this
+    # job too, through workflow_call.
+    timeout-minutes: ${{ matrix.arch == 'x64' && 45 || 30 }}
     steps:
       - uses: actions/checkout@v7
 

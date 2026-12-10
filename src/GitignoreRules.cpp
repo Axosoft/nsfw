@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -19,10 +20,10 @@ char upperAscii(char c) {
 // between separators (or at either end) matches across them.
 class Glob {
 public:
-  Glob(const char *pattern, bool caseSensitive):
+  Glob(const char *pattern, bool caseSensitive, bool hasDoubleStar):
     mPattern(pattern),
     mCaseSensitive(caseSensitive),
-    mMemoized(strstr(pattern, "**") != NULL) {}
+    mMemoized(hasDoubleStar) {}
 
   bool matches(const char *text, bool matchOnDepthLimit) const {
     mText = text;
@@ -246,7 +247,7 @@ GitignoreRules parseGitignoreRules(const std::string &content) {
     }
     line.resize(keep);
 
-    GitignoreRule rule = { "", false, false, false };
+    GitignoreRule rule = {};
     if (!line.empty() && line[0] == '!') {
       rule.negated = true;
       line.erase(0, 1);
@@ -270,8 +271,10 @@ GitignoreRules parseGitignoreRules(const std::string &content) {
     if (line.empty()) {
       continue;
     }
-    rule.pattern = line;
-    rules.push_back(rule);
+    rule.literal = strpbrk(line.c_str(), "\\?*[") == nullptr;
+    rule.hasDoubleStar = strstr(line.c_str(), "**") != nullptr;
+    rule.pattern = std::move(line);
+    rules.push_back(std::move(rule));
   }
   return rules;
 }
@@ -280,14 +283,17 @@ GitignoreRules parseGitignoreRules(const std::string &content) {
 GitignoreMatch matchGitignoreRules(const GitignoreRules &rules, const std::string &relative, bool isDirectory,
   bool caseSensitive) {
   const size_t slash = relative.rfind('/');
-  const std::string name = slash == std::string::npos ? relative : relative.substr(slash + 1);
+  const char *name = relative.c_str() + (slash == std::string::npos ? 0 : slash + 1);
   for (auto rule = rules.rbegin(); rule != rules.rend(); ++rule) {
     if (rule->directoryOnly && !isDirectory) {
       continue;
     }
-    const std::string &text = rule->anchored ? relative : name;
+    const char *text = rule->anchored ? relative.c_str() : name;
+    const char *pattern = rule->pattern.c_str();
     // An uncertain match must never remove coverage: only treat it as a match if it re-includes the path.
-    if (Glob(rule->pattern.c_str(), caseSensitive).matches(text.c_str(), rule->negated)) {
+    const bool matches = rule->literal && caseSensitive ? strcmp(pattern, text) == 0 :
+      Glob(pattern, caseSensitive, rule->hasDoubleStar).matches(text, rule->negated);
+    if (matches) {
       return rule->negated ? GitignoreMatch::INCLUDED : GitignoreMatch::IGNORED;
     }
   }

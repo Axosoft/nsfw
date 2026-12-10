@@ -74,12 +74,10 @@ private:
   struct Link {
     // As the native watchers spell it, unless its key spells it the same, see pathOf().
     std::string path;
-    // The keys of the paths it goes through after itself, the file it leads to last.
-    std::vector<std::string> chain;
-    // The keys of the symlinks to directories the paths it goes through are written through: changing them changes it.
-    // None of them twice, nor one the chain has.
-    std::vector<std::string> through;
-    // The file it leads to while followed, '/' separated and spelled as the native watchers spell it, see emit().
+    // Both refer to keys owned by mThrough. A direct link only uses targetKey.
+    const std::string *targetKey = nullptr;
+    std::vector<const std::string *> dependencies;
+    // The followed target's spelling is stored separately only when it differs from its key.
     std::string target;
     // It leads to a path below the watched one that isn't a directory, which may not exist.
     bool followed = false;
@@ -94,6 +92,17 @@ private:
   using Links = std::map<std::string, Link, std::less<>>;
   // A symlink with its key. Its address tells it from the others for as long as mLinks holds it.
   using Entry = Links::value_type;
+  struct Resolution {
+    std::vector<std::string> dependencies;
+    std::string targetKey;
+    std::string target;
+    bool followed = false;
+    bool treeDirectory = false;
+  };
+  struct MovedLink {
+    std::string suffix, targetKey;
+    bool shown;
+  };
   void walkTree(const IgnoredDirectory &ignored);
   std::string keyOf(const std::string &path) const;
   std::string physical(const std::string &path) const;
@@ -108,13 +117,14 @@ private:
   static const std::string &pathOf(const std::string &key, const Link &link);
   bool reported(const Entry &entry) const;
   std::string addLink(const std::string &directory, const std::string &name);
-  bool resolve(Entry &entry, bool &present);
-  bool follow(const std::string &path, Link &link, bool &present) const;
-  std::filesystem::path resolveTarget(const std::filesystem::path &written, Link &link) const;
-  void index(const Entry &entry);
+  bool resolve(Links::iterator entry, bool &present);
+  bool follow(const std::string &path, Resolution &resolution, bool &present) const;
+  std::filesystem::path resolveTarget(const std::filesystem::path &written,
+    std::vector<std::string> &dependencies) const;
+  void index(Links::iterator entry, Resolution &&resolution);
   void unindex(Entry &entry);
   void linksThrough(const std::string &key, std::set<std::string> &exact, std::set<std::string> &below) const;
-  std::vector<Links::node_type> takeLinksAtOrBelow(const std::string &key);
+  void removeLinksAtOrBelow(const std::string &key, std::vector<MovedLink> *moved = nullptr);
   void emit(Change change, const Entry &entry, std::vector<Derived> &derived) const;
 
   const bool mCaseSensitive;

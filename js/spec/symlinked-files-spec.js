@@ -208,6 +208,29 @@ describe('Symlinked files', function() {
     await waitFor('second', DELETED, 'removal');
   });
 
+  it('keeps following a shared target after one symlink is removed', async function() {
+    await watchTree();
+    const removed = path.join(inPath, 'removed');
+    await fsp.symlink('target.file', removed, 'file');
+    await fsp.symlink('target.file', path.join(inPath, 'remaining'), 'file');
+    await waitForAppearance('removed');
+    await waitForAppearance('remaining');
+    await settle();
+
+    await modify(target);
+    await waitFor('removed', MODIFIED, 'modification');
+    await waitFor('remaining', MODIFIED, 'modification');
+    await settle();
+
+    await fsp.unlink(removed);
+    await settle();
+    await modify(target);
+    await waitFor('target.file', MODIFIED, 'modification');
+    await waitFor('remaining', MODIFIED, 'modification');
+    await barrier(events, inPath);
+    assert.deepStrictEqual(reportedUnder('removed'), []);
+  });
+
   it('follows symlinks and targets in a renamed directory', async function() {
     const directory = path.join(inPath, 'dir');
     await fsp.mkdir(directory);

@@ -11,6 +11,8 @@ struct GitignoreRule {
   bool directoryOnly;
   // Matches the path relative to the directory of its file, not only the last name.
   bool anchored;
+  bool literal;
+  bool hasDoubleStar;
   bool operator==(const GitignoreRule &other) const {
     return pattern == other.pattern && negated == other.negated && directoryOnly == other.directoryOnly &&
       anchored == other.anchored;

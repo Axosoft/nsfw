@@ -340,6 +340,13 @@ private:
     int watchDescriptor, EmitCreatedEvent emitCreatedEvent);
   enum class WatchedPathStatus { SAME_DIRECTORY, CHANGED, UNAVAILABLE };
   WatchedPathStatus watchedPathStatus() const;
+  // hasErrored() for each directory a scan watches: the watched path is looked up at most once per ROOT_CHECK_INTERVAL,
+  // which spares a stat() for nearly every directory of a big tree and still stops a scan soon after the root changed.
+  bool hasErroredSince();
+  static constexpr std::chrono::milliseconds ROOT_CHECK_INTERVAL = std::chrono::milliseconds(5);
+  // When hasErroredSince() last looked the watched path up. Only the threads that create nodes use it, under the
+  // tree's own exclusion, so it needs no lock.
+  std::chrono::steady_clock::time_point mRootCheckedAt;
 
   // mError: the event loop thread records errors while it handles events, and so do the threads that add watches outside it
   // (the initial scan on start, updateExcludedPaths()). The delivery thread reads it in getError(), and any thread

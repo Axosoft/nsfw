@@ -246,6 +246,20 @@ bool InotifyTree::hasErrored() {
   return true;
 }
 
+// By time, not by count: a scan whose directories each take long still checks the root before every one of them.
+bool InotifyTree::hasErroredSince() {
+  {
+    std::lock_guard<std::mutex> lock(mErrorMutex);
+    if (!mError.message.empty()) return true;
+  }
+  if (std::chrono::steady_clock::now() - mRootCheckedAt < ROOT_CHECK_INTERVAL) {
+    return false;
+  }
+  const bool errored = hasErrored();
+  mRootCheckedAt = std::chrono::steady_clock::now();
+  return errored;
+}
+
 bool InotifyTree::isRootAlive() {
   return mRoot != NULL;
 }
@@ -3450,7 +3464,7 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
 }
 
 bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
-  if (mTree->hasErrored()) {
+  if (mTree->hasErroredSince()) {
     return false;
   }
 

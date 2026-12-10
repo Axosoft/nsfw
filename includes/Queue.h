@@ -23,27 +23,27 @@ enum EventType {
 };
 
 struct Event {
-  Event(
-    const EventType type,
-    const std::string &fromDirectory,
-    const std::string &fromFile,
-    const std::string &toDirectory,
-    const std::string &toFile,
-    const PathFilter::Kind kind
-  ) :
-    type(type),
-    fromDirectory(fromDirectory),
-    toDirectory(toDirectory),
-    fromFile(fromFile),
-    toFile(toFile),
-    kind(kind)
-  {}
+  struct Destination {
+    std::string directory, file;
+  };
 
-  EventType type;
-  std::string fromDirectory, toDirectory, fromFile, toFile;
+  static std::unique_ptr<Event> create(EventType type, const std::string &fromDirectory, const std::string &fromFile,
+    const std::string &toDirectory, const std::string &toFile, PathFilter::Kind kind);
+  virtual ~Event() = default;
+  virtual const Destination *destination() const { return nullptr; }
+
+  const EventType type;
   // What the entry itself is, not what a symlink leads to: what tells removing it with unlink from removing it as a
   // directory. A symlink is a FILE, except on Windows, where a directory symlink or junction is a DIRECTORY.
   PathFilter::Kind kind;
+  std::string fromDirectory, fromFile;
+
+private:
+  class Rename;
+
+  Event(EventType type, const std::string &fromDirectory, const std::string &fromFile, PathFilter::Kind kind)
+    : type(type), kind(kind), fromDirectory(fromDirectory), fromFile(fromFile) {}
+  Event(const Event &) = delete;
 };
 
 // Events dequeued for JavaScript. Its fields belong to the queue, under its mutex.

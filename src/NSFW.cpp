@@ -270,10 +270,10 @@ void NSFW::callEventJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t 
       event["kind"] = Napi::Number::New(env, toJsKind(events[i]->kind));
       event["directory"] = Napi::String::New(env, events[i]->fromDirectory);
 
-      if (events[i]->type == RENAMED) {
+      if (const auto *destination = events[i]->destination()) {
         event["oldFile"] = Napi::String::New(env, events[i]->fromFile);
-        event["newDirectory"] = Napi::String::New(env, events[i]->toDirectory);
-        event["newFile"] = Napi::String::New(env, events[i]->toFile);
+        event["newDirectory"] = Napi::String::New(env, destination->directory);
+        event["newFile"] = Napi::String::New(env, destination->file);
       } else {
         event["file"] = Napi::String::New(env, events[i]->fromFile);
       }

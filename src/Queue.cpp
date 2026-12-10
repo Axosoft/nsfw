@@ -3,6 +3,26 @@
 
 #pragma unmanaged
 
+class Event::Rename final : public Event {
+public:
+  Rename(const std::string &fromDirectory, const std::string &fromFile, const std::string &toDirectory,
+    const std::string &toFile, PathFilter::Kind kind)
+    : Event(RENAMED, fromDirectory, fromFile, kind), mDestination{toDirectory, toFile} {}
+
+  const Destination *destination() const override { return &mDestination; }
+
+private:
+  Destination mDestination;
+};
+
+std::unique_ptr<Event> Event::create(EventType type, const std::string &fromDirectory, const std::string &fromFile,
+  const std::string &toDirectory, const std::string &toFile, PathFilter::Kind kind) {
+  if (type == RENAMED) {
+    return std::make_unique<Rename>(fromDirectory, fromFile, toDirectory, toFile, kind);
+  }
+  return std::unique_ptr<Event>(new Event(type, fromDirectory, fromFile, kind));
+}
+
 void EventQueue::clear() {
   Dropped dropped;
   std::lock_guard<std::mutex> lock(mutex);
@@ -296,7 +316,7 @@ void EventQueue::push(
       mOverflowed = overflowed = true;
       dropLocked(dropped);
     } else {
-      queue.emplace_back(std::unique_ptr<Event>(new Event(type, fromDirectory, fromFile, toDirectory, toFile, kind)));
+      queue.emplace_back(Event::create(type, fromDirectory, fromFile, toDirectory, toFile, kind));
       held = mHolding;
       flush = !held && flushDueLocked();
     }

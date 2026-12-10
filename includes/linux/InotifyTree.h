@@ -26,6 +26,7 @@
 
 #include "../PathFilter.h"
 #include "../WatchError.h"
+#include "CompactVector.h"
 #include "NodeTable.h"
 
 /**
@@ -187,7 +188,7 @@ private:
                                 | IN_DELETE_SELF
                                 | IN_ONLYDIR;
 
-    using Children = std::vector<InotifyNode *>;
+    using Children = CompactVector<InotifyNode *>;
     Children::iterator childPlace(std::string_view name);
     void eraseChild(Children::iterator place);
     InotifyNode *findChild(std::string_view name);

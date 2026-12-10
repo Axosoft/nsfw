@@ -3143,7 +3143,7 @@ void InotifyTree::InotifyNode::removeChildren() {
     delete child;
     child = nullptr;
   }
-  mChildren = Children();
+  mChildren.clearAndFree();
 }
 
 InotifyTree::InotifyNode::Children::iterator InotifyTree::InotifyNode::childPlace(std::string_view name) {

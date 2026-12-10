@@ -2411,11 +2411,13 @@ describe('Node Sentinel File Watcher', function() {
       async function() {
         const inPath = path.join(workDir, 'test4');
         const events = [];
+        const delivered = new Set();
         let batches = 0;
         const errors = [];
         let watch = await nsfw(inPath, batch => {
           batches++;
           events.push(...batch);
+          for (const event of batch) delivered.add(event.file);
         }, {
           debounceMS: 60000,
           maxQueuedEvents: 100,
@@ -2423,16 +2425,23 @@ describe('Node Sentinel File Watcher', function() {
         });
         try {
           await watch.start();
-          // More than maxQueuedEvents within one debounce, while this thread takes every batch.
+          // More than maxQueuedEvents within one debounce, while this thread takes every batch. A file written empty
+          // is one event on Linux and at most two elsewhere. Staying 50 files ahead of what was delivered reaches half
+          // of the room without passing maxQueuedEvents, even when a busy runner starves the native thread.
           for (let i = 0; i < 200; i++) {
-            await fsp.writeFile(path.join(inPath, `flushed-${i}.file`), 'Flushed');
+            if (i - delivered.size >= 50) {
+              await waitUntil(() => i - delivered.size < 50 || errors.length > 0,
+                { message: `${delivered.size} of ${i} files delivered` });
+              assert.deepStrictEqual(errors, []);
+            }
+            await fsp.writeFile(path.join(inPath, `flushed-${i}.file`), '');
           }
-          // The last ones, fewer than half of the room, wait out the debounce.
           await waitForEvent(events, event => event.file === 'flushed-149.file', 'flushed-149.file');
           assert.deepStrictEqual(errors, []);
           assert.ok(batches > 2, `${batches} batches`);
         } finally {
-          await watch.stop();
+          // Not running once the queue overflowed, which the assertions report.
+          await watch.stop().catch(() => {});
           watch = null;
         }
       });

@@ -21,8 +21,13 @@
 #include <thread>
 #include <mutex>
 
+#include <string_view>
+#include <memory>
+
 #include "../PathFilter.h"
 #include "../WatchError.h"
+#include "CompactVector.h"
+#include "NodeTable.h"
 
 /**
  * void EmitCreatedEvent(std::string directory, std::string file, PathFilter::Kind kind);
@@ -40,11 +45,6 @@ class InotifyTree {
   using ExcludedNames = std::unordered_set<std::string>;
   // A directory, wherever a path to it is.
   using Directory = std::pair<dev_t, ino_t>;
-  struct DirectoryHash {
-    size_t operator()(const Directory &directory) const {
-      return std::hash<ino_t>()(directory.second) ^ (std::hash<dev_t>()(directory.first) * 0x9e3779b97f4a7c15ULL);
-    }
-  };
 public:
   // errorRecorded: called once, by the thread that records the first error, outside the tree's locks.
   InotifyTree(int inotifyInstance, std::string path, const std::vector<std::string> &excludedPaths,
@@ -57,6 +57,9 @@ public:
   bool isRootAlive();
   bool nodeExists(int wd);
   bool isRootExcluded() const;
+  bool excludesRoot(const std::vector<std::string> &excludedPaths) const;
+  bool hasSuppressedRootEvents() const { return mRootExcluded || mBytesHandled < mSuppressedRootThrough; }
+  bool suppressesRootEvent(int wd, uint32_t mask, size_t offset) const;
   bool isExcludedEntry(const std::string &directory, const std::string &name) const;
   void removeDirectory(int wd, EmitCreatedEvent emitCreatedEvent);
   void forgetIncompleteScans();
@@ -112,25 +115,30 @@ public:
 private:
   class InotifyNode {
   public:
-    // fullPath: this node's, stored only for a node with no parent: a child's is derived from its parent's.
-    InotifyNode(
-      InotifyTree *tree,
-      InotifyNode *parent,
-      const std::string &fullPath,
-      std::string name,
-      dev_t device,
-      ino_t inodeNumber,
-      bool throughSymlink,
-      EmitCreatedEvent emitCreatedEvent = nullptr
-    );
+    InotifyNode(InotifyTree *tree, InotifyNode *parent, std::string name, Directory directory, bool throughSymlink);
+    bool start(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent = nullptr);
 
     // Calls visit with each node below this one, a parent before its children. It mustn't change the tree.
     template <typename Visit> void forEachBelow(const Visit &visit) {
       for (InotifyNode *child : mChildren) {
-        visit(child);
-        child->forEachBelow(visit);
+        if (child != nullptr) {
+          visit(child);
+          child->forEachBelow(visit);
+        }
       }
     }
+    // How the tree finds a node by its watch descriptor and by its directory, see NodeTable: the node holds both.
+    struct ByWatchDescriptor {
+      static int keyOf(const InotifyNode *node) { return node->mWatchDescriptor; }
+      static uint64_t hash(int watchDescriptor) { return static_cast<uint32_t>(watchDescriptor); }
+    };
+    struct ByDirectory {
+      static Directory keyOf(const InotifyNode *node) { return { node->mDevice, node->mInodeNumber }; }
+      static uint64_t hash(const Directory &directory) {
+        return static_cast<uint64_t>(directory.second) ^
+          (static_cast<uint64_t>(directory.first) * UINT64_C(0x9e3779b97f4a7c15));
+      }
+    };
     // fullPath: this node's, which the caller builds once for what it does with the node.
     bool createChild(const std::string &fullPath, const std::string &name, EmitCreatedEvent emitCreatedEvent = nullptr,
       bool reportEntry = false, uint64_t reportedUntil = 0, unsigned char type = DT_UNKNOWN);
@@ -145,13 +153,14 @@ private:
     ino_t getInodeNumber();
     bool inotifyInit(const std::string &fullPath);
     bool registrationMatchesPath(const std::string &fullPath);
-    bool isAlive();
+    bool isAlive() const { return mAlive; }
     bool leadsToItself();
     bool leadsToItself(const std::string &fullPath);
     // At a symlink that no longer leads to its directory.
     bool isAtStaleLink();
     InotifyNode *pullChild(std::string name);
     bool removeChild(std::string name);
+    void removeChildren();
     void takeChildAsName(InotifyNode *child, std::string name);
     bool scan(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent, bool rescan = false,
       bool reportEntries = false);
@@ -179,25 +188,23 @@ private:
                                 | IN_DELETE_SELF
                                 | IN_ONLYDIR;
 
-    // Orders the children by name, which can be looked up without a node: the name is only kept in the child.
-    struct ByName {
-      using is_transparent = void;
-      bool operator()(const InotifyNode *a, const InotifyNode *b) const { return a->mName < b->mName; }
-      bool operator()(const InotifyNode *a, const std::string &b) const { return a->mName < b; }
-      bool operator()(const std::string &a, const InotifyNode *b) const { return a < b->mName; }
-    };
+    using Children = CompactVector<InotifyNode *>;
+    Children::iterator childPlace(std::string_view name);
+    void eraseChild(Children::iterator place);
+    InotifyNode *findChild(std::string_view name);
     void adopt(InotifyNode *child);
     // Keeps the path of a node without a parent: leaving one, it keeps the path it had there until another takes it.
     void setParent(InotifyNode *newParent);
 
     // The path isn't kept: it is the parent's and the name, see getFullPath(), so a rename changes no path below it.
-    std::set<InotifyNode *, ByName> mChildren;
+    // Sorted by the names stored in the children themselves.
+    Children mChildren;
     std::string mName;
     InotifyNode *mParent;
     InotifyTree *mTree;
     dev_t mDevice;
     ino_t mInodeNumber;
-    int mWatchDescriptor;
+    int mWatchDescriptor = -1;
     // Bitfields keep the node in a smaller malloc bin. C++17 has no default initializers for them: the ctor sets them.
     bool mWatchDescriptorInitialized : 1;
     bool mAlive : 1;
@@ -209,8 +216,8 @@ private:
     bool mThroughSymlink : 1;
   };
 
-  void addNodeReferenceByWD(int watchDescriptor, InotifyNode *node);
   void removeNodeReferenceByWD(int watchDescriptor, InotifyNode *node);
+  InotifyNode *findStartedNode(const Directory &directory);
   InotifyNode * findNodeOf(const struct stat &file);
   InotifyNode * findNodeByPath(const std::string path);
   InotifyNode * findNodeAtTreePath(const std::string &path);
@@ -334,6 +341,13 @@ private:
     int watchDescriptor, EmitCreatedEvent emitCreatedEvent);
   enum class WatchedPathStatus { SAME_DIRECTORY, CHANGED, UNAVAILABLE };
   WatchedPathStatus watchedPathStatus() const;
+  // hasErrored() for each directory a scan watches: the watched path is looked up at most once per ROOT_CHECK_INTERVAL,
+  // which spares a stat() for nearly every directory of a big tree and still stops a scan soon after the root changed.
+  bool hasErroredSince();
+  static constexpr std::chrono::milliseconds ROOT_CHECK_INTERVAL = std::chrono::milliseconds(5);
+  // When hasErroredSince() last looked the watched path up. Only the threads that create nodes use it, under the
+  // tree's own exclusion, so it needs no lock.
+  std::chrono::steady_clock::time_point mRootCheckedAt;
 
   // mError: the event loop thread records errors while it handles events, and so do the threads that add watches outside it
   // (the initial scan on start, updateExcludedPaths()). The delivery thread reads it in getError(), and any thread
@@ -344,9 +358,10 @@ private:
   std::mutex mErrorMutex;
   std::function<void()> mErrorRecorded;
   const int mInotifyInstance;
-  std::unordered_map<int, InotifyNode *> mInotifyNodeByWatchDescriptor;
-  // A null value reserves a directory while its node is being constructed.
-  std::unordered_map<Directory, InotifyNode *, DirectoryHash> mNodesByDirectory;
+  bool mStopping = false;
+  NodeTable<InotifyNode, InotifyNode::ByWatchDescriptor> mInotifyNodeByWatchDescriptor;
+  // Starting nodes reserve their identities before scanning and are visible only to the deduplication check.
+  NodeTable<InotifyNode, InotifyNode::ByDirectory> mNodesByDirectory;
   // The path of each node with no parent: the root, and a node pulled from its parent until another one takes it,
   // whose path (and the paths below it) stays where it was, see InotifyNode::getFullPath().
   std::unordered_map<const InotifyNode *, std::string> mPathsOfTopNodes;
@@ -544,6 +559,9 @@ private:
   bool mLinksAwaitScans = false;
   std::shared_ptr<UpdateCompletion> mLinkUpdate;
   bool mRootExcluded = false;
+  uint64_t mSuppressedRootThrough = 0;
+  void pruneExcludedRoot(InotifyNode *root);
+  void refreshRestoredRootRules();
   // The directories it ignores are rejected like excluded paths, by the tree's own path, see exclusionOfChild(). Its
   // answers change with its patterns and ignore files too, see excludeFiltered() and includeFiltered().
   std::shared_ptr<PathFilter> mFilter;

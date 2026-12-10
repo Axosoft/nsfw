@@ -77,6 +77,10 @@
                     }
                 }
             }],
+            ["OS=='linux'", {
+                # Node-API marks its registration entry points for export.
+                "cflags_cc": ["-fvisibility=hidden", "-fvisibility-inlines-hidden"]
+            }],
             ["OS=='linux' or OS=='freebsd'", {
                 "defines": [
                     "NSFW_TEST_SLOW_<!(node -p process.env.NSFW_TEST_SLOW)"

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- On Linux, directory watchers use less memory for directories and symbolic links. Startup skips ordinary files
+  when scanning for directories and avoids repeated path lookups for symlinks. Shutdown releases the tree in one pass.
+- Excluding the watched root with `excludedPaths` on Linux keeps one inotify watch on the root. Including it again
+  restores watches for its visible descendants without reporting changes made during the exclusion.
+
 ## 3.5.0
 
 ### Added

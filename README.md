@@ -130,7 +130,9 @@ promise `nsfw()` returns reject; the ones outside the watched path are ignored. 
 `/home/nsfw/dir2/build` does not exclude `/home/nsfw/dir2/build-tools`. Trailing separators are dropped.
 You can update the excludedPaths array without restarting the service using the `updateExcludedPaths` function, which
 handles the paths the same way and resolves with the paths that call set, without the ignored ones.
-`getExcludedPaths` resolves with the current ones.
+`getExcludedPaths` resolves with the current ones. On Linux, excluding the watched root itself keeps one inotify
+watch to detect its removal or replacement. Including it again restores watches for its visible descendants before
+`updateExcludedPaths` resolves.
 To migrate, write each path relative to the watched directory with a leading `/`, which anchors it there:
 `path.join(dir, 'node_modules')` becomes `'/node_modules'` and `path.join(dir, 'a', 'b')` becomes `'/a/b'`, with `/`
 as separator on every platform. Escape with `\` the characters patterns treat specially (`*`, `?`, `[`, `\`, a leading

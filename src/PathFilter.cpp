@@ -858,6 +858,21 @@ void PathFilter::forget(const std::string &directory, const std::string &name) {
   dropBelow(toBase(entry));
 }
 
+void PathFilter::forgetUnwatchedDirectoryRules() {
+  std::lock_guard<std::mutex> lock(mMutex);
+  if (mGitignore) dropBelow(toBase(""));
+}
+
+std::string PathFilter::infoExcludeDirectory() const {
+  return mInfoExcludeEventPath.empty() ? "" : fromGeneric(parentOf(mInfoExcludeEventPath));
+}
+
+void PathFilter::refreshUnwatchedInfoExclude() {
+  std::lock_guard<std::mutex> lock(mMutex);
+  refresh(mInfoExclude, fromGeneric(mInfoExcludePath), false, nullptr);
+  mInfoExclude.applied = mInfoExclude.rules;
+}
+
 // The rules read at entry and below it, from "entry/" up to "entry0", '0' following '/', all of them for "", go.
 void PathFilter::dropBelow(const std::string &entry, bool dropSeen) {
   const std::string key = keyOf(entry);

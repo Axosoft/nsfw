@@ -538,7 +538,10 @@ void InotifyService::setError(const WatchError &error) {
 std::future<bool> InotifyService::updateExcludedPaths(const std::vector<std::string> &excludedPaths) {
   // Adds and removes tree nodes, which the event loop thread reads and changes while it handles events.
   std::unique_lock<std::mutex> lock = mEventLoop->lockEventHandling();
+  const bool wasRootExcluded = mTree->isRootExcluded();
+  if (wasRootExcluded && !mTree->excludesRoot(excludedPaths) && !mEventLoop->drain()) return {};
   auto completion = mTree->updateExcludedPaths(excludedPaths, emitCreated());
+  if (!wasRootExcluded && mTree->isRootExcluded() && mSymlinks) mSymlinks->clearLinks();
   // The event loop may be waiting for events, and the first removals wake it up for the rest, and for the retries.
   mTree->removeDroppedWatches(0);
   mEventLoop->wakeForEntryRetry();

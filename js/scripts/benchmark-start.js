@@ -1,5 +1,8 @@
-// Measures how long start() takes on a directory tree and how much memory the watcher holds once started.
+/* eslint-disable no-console */
+// Measures how long start() takes on a directory tree, how much memory the watcher holds once started and, on Linux,
+// how many inotify watches it takes.
 // Usage: node --expose-gc js/scripts/benchmark-start.js <path> [runs]
+const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
 const nsfw = require('../dist');
@@ -26,6 +29,29 @@ async function measure(targetPath) {
   return { startMS, stopMS, rssDelta };
 }
 
+function peakRssKiB() {
+  // On Linux getrusage can include memory used before exec(), when the shell was still running.
+  if (process.platform === 'linux' && fs.existsSync('/proc/self/status')) {
+    const status = fs.readFileSync('/proc/self/status', 'utf8');
+    const peak = /^VmHWM:\s+(\d+) kB$/m.exec(status);
+    if (peak) return Number(peak[1]);
+  }
+  return process.resourceUsage().maxRSS;
+}
+
+// Reading fdinfo for a large tree allocates several MiB. Take this sample after recording the timing and peak RSS.
+async function watchCount(targetPath) {
+  const { countInotifyWatches } = require('../spec/common');
+  const watcher = await nsfw(targetPath, () => {}, { errorCallback: fail });
+  const before = countInotifyWatches();
+  await watcher.start();
+  try {
+    return countInotifyWatches() - before;
+  } finally {
+    await watcher.stop();
+  }
+}
+
 async function main() {
   const [targetArg, runsArg = '5'] = process.argv.slice(2);
   if (!targetArg) {
@@ -36,7 +62,7 @@ async function main() {
   if (!Number.isInteger(runs) || runs < 1) {
     throw new Error('runs must be a positive integer');
   }
-  // The first run is the only one whose memory the process hadn't taken already. Its time counts a cold page cache.
+  // Later runs can reuse memory and filesystem cache populated by the first start.
   const { rssDelta } = await measure(targetPath);
   const results = [];
   for (let i = 0; i < runs; ++i) {
@@ -46,7 +72,10 @@ async function main() {
   console.log(`start_ms=${median('startMS').toFixed(1)}`);
   console.log(`stop_ms=${median('stopMS').toFixed(1)}`);
   console.log(`rss_delta_mb=${(rssDelta / 1024 / 1024).toFixed(1)}`);
-  console.log(`max_rss_mb=${(process.resourceUsage().maxRSS / 1024).toFixed(1)}`);
+  console.log(`max_rss_mb=${(peakRssKiB() / 1024).toFixed(1)}`);
+  if (process.platform === 'linux' && fs.existsSync('/proc/self/fdinfo')) {
+    console.log(`watches=${await watchCount(targetPath)}`);
+  }
 }
 
 main().catch(fail);

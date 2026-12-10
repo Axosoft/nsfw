@@ -112,6 +112,9 @@ public:
   // scanned afresh: nothing the tree holds was decided with them anymore. Ones that couldn't be read stay, so a failure
   // doesn't stand for "no rules" next time.
   void forget(const std::string &directory, const std::string &name);
+  void forgetUnwatchedDirectoryRules();
+  std::string infoExcludeDirectory() const;
+  void refreshUnwatchedInfoExclude();
 
   // Increased each time the rules in force from an ignore file change, whenever it is read again: the answers about
   // the paths below it may have changed.

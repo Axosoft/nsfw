@@ -54,6 +54,7 @@ public:
   void stopWalk();
 
   void setExcludedPaths(const std::vector<std::string> &excludedPaths);
+  void clearLinks();
 
   // For a watcher that reports a directory through a symlink to it: the changes under a symlink in it are reported
   // where the watcher reports the symlink's own. Called from eventHappened() only, so it must be safe to call from
@@ -71,14 +72,15 @@ public:
 
 private:
   struct Link {
-    std::string key;
-    std::string directory, name;
+    // As the native watchers spell it, unless its key spells it the same, see pathOf().
+    std::string path;
     // The keys of the paths it goes through after itself, the file it leads to last.
     std::vector<std::string> chain;
     // The keys of the symlinks to directories the paths it goes through are written through: changing them changes it.
+    // None of them twice, nor one the chain has.
     std::vector<std::string> through;
-    // Spelled as the native watchers spell it.
-    std::string targetDirectory, targetName;
+    // The file it leads to while followed, '/' separated and spelled as the native watchers spell it, see emit().
+    std::string target;
     // It leads to a path below the watched one that isn't a directory, which may not exist.
     bool followed = false;
     // Whether what it leads to was last reported there: what its events have told, which the disk may be ahead of.
@@ -87,7 +89,11 @@ private:
     // It leads to a directory below the watched path, which the watcher may report paths through.
     bool treeDirectory = false;
   };
-
+  // By the keys of their paths: comparable, '/' separated. Ordered, so the symlinks below a directory are a range, and
+  // looked up by a part of a key without copying it.
+  using Links = std::map<std::string, Link, std::less<>>;
+  // A symlink with its key. Its address tells it from the others for as long as mLinks holds it.
+  using Entry = Links::value_type;
   void walkTree(const IgnoredDirectory &ignored);
   std::string keyOf(const std::string &path) const;
   std::string physical(const std::string &path) const;
@@ -99,34 +105,36 @@ private:
   std::string nativeJoin(const std::string &directory, const std::string &name) const;
   bool isExcludedKey(const std::string &key) const;
   bool isBelowKey(const std::string &key, const std::string &ancestor) const;
-  bool reported(const Link &link) const;
+  static const std::string &pathOf(const std::string &key, const Link &link);
+  bool reported(const Entry &entry) const;
   std::string addLink(const std::string &directory, const std::string &name);
-  void removeLink(const std::string &key);
-  bool resolve(Link &link, bool &present);
-  void dependOnLinksIn(const std::filesystem::path &written, Link &link) const;
-  void index(const Link &link);
-  void unindex(const Link &link);
+  bool resolve(Entry &entry, bool &present);
+  bool follow(const std::string &path, Link &link, bool &present) const;
+  std::filesystem::path resolveTarget(const std::filesystem::path &written, Link &link) const;
+  void index(const Entry &entry);
+  void unindex(Entry &entry);
   void linksThrough(const std::string &key, std::set<std::string> &exact, std::set<std::string> &below) const;
-  std::vector<Link> takeLinksAtOrBelow(const std::string &key);
-  void emit(Change change, const Link &link, std::vector<Derived> &derived) const;
+  std::vector<Links::node_type> takeLinksAtOrBelow(const std::string &key);
+  void emit(Change change, const Entry &entry, std::vector<Derived> &derived) const;
 
   const bool mCaseSensitive;
   const bool mThroughDirectoryLinks;
-  // The keys of the symlinks to directories in the tree.
-  std::set<std::string> mTreeDirectoryLinks;
+  // How many of the symlinks lead to a directory in the tree.
+  size_t mTreeDirectoryLinks = 0;
   // The watched path as the watcher was given it, '/' separated, and its key. Symlinks lead to real paths, which
   // are mapped below it through the key of its real path.
   std::string mNativeWatchedPath;
   std::string mWatchedPath;
   std::string mWatchedKey;
   std::string mRealWatchedKey;
+  // The real path was found, and mRealWatchedKey is its key; else it is mWatchedKey.
+  bool mRealWatchedPathFound = false;
   std::vector<std::string> mExcludedKeys;
   ReportedDirectory mReportedDirectory;
-  // By the keys of their paths: comparable, '/' separated.
-  std::map<std::string, Link> mLinks;
-  // The keys of the symlinks each path in a chain is in, by that path's key. Ordered, so the paths below a directory
-  // are a range.
-  std::map<std::string, std::set<std::string>> mThrough;
+  Links mLinks;
+  // The symlinks each path in a chain is in, by that path's key, in the order of their addresses. Ordered, so the paths
+  // below a directory are a range.
+  std::map<std::string, std::vector<const Entry *>> mThrough;
   std::mutex mMutex;
   std::thread mWalk;
   std::atomic<bool> mStopWalk{false};

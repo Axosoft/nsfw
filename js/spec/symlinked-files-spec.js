@@ -546,6 +546,71 @@ describe('Symlinked files', function() {
     await waitFor('link', DELETED, 'removal');
   });
 
+  it('resolves a parent component after following a directory symlink', async function(t) {
+    if (process.platform !== 'linux') {
+      t.skip('Linux resolves directory symlinks before parent components');
+      return;
+    }
+    const real = path.join(inPath, 'real');
+    const realTarget = path.join(real, 'nested.file');
+    const via = path.join(inPath, 'via');
+    await fsp.mkdir(path.join(real, 'inner'), { recursive: true });
+    await fsp.writeFile(realTarget, 'target');
+    await watchTree();
+    await fsp.symlink('real/inner', via, 'dir');
+    await fsp.symlink('via/../nested.file', path.join(inPath, 'link'), 'file');
+    await waitForAppearance('link');
+    await settle();
+
+    await modify(realTarget);
+    await waitFor('link', MODIFIED, 'modification');
+    await settle();
+
+    await fsp.unlink(via);
+    await waitFor('link', DELETED, 'removal');
+  });
+
+  it('does not follow a parent component through an unsearchable directory', async function(t) {
+    if (process.platform !== 'linux') {
+      t.skip('requires Linux symlink resolution');
+      return;
+    }
+    const locked = path.join(inPath, 'locked');
+    const accessible = path.join(inPath, 'accessible');
+    const nestedTarget = path.join(accessible, 'nested.file');
+    const links = [
+      ['parent', 'locked/../target.file'],
+      ['dot-and-parent', 'locked/./../target.file'],
+      ['absolute-dot', `${locked}/.././target.file`],
+      ['ordinary-parent', 'locked/../accessible/nested.file']
+    ];
+    await fsp.mkdir(accessible);
+    await fsp.writeFile(nestedTarget, 'target');
+    await fsp.mkdir(locked, { mode: 0 });
+    try {
+      for (const [name, linkTarget] of links) await fsp.symlink(linkTarget, path.join(inPath, name), 'file');
+      try {
+        await fsp.stat(path.join(inPath, links[0][0]));
+        t.skip('the process can search a directory with mode 000');
+        return;
+      } catch (error) {
+        assert.strictEqual(error.code, 'EACCES');
+      }
+
+      await watchTree();
+      await settle();
+      await modify(target);
+      await modify(nestedTarget);
+      await waitFor('target.file', MODIFIED, 'modification');
+      await waitForEvent(events, event => event.directory === accessible && event.file === 'nested.file' &&
+        event.action === MODIFIED, 'modification of nested.file');
+      await barrier(events, inPath);
+      for (const [name] of links) assert.deepStrictEqual(reportedUnder(name), []);
+    } finally {
+      await fsp.chmod(locked, 0o700);
+    }
+  });
+
   it('keeps following symlinks while paused', async function() {
     await watchTree();
     await watch.pause();

@@ -161,6 +161,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     return true;
   };
 
+  const bool suppressRootEvents = inotifyService->mTree->hasSuppressedRootEvents();
   inotifyService->startRead(bytesRead);
   ssize_t position = 0;
   eventsRead = 0;
@@ -178,6 +179,11 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     // So did the queue JavaScript takes events from: the delivery thread reports it, and the run ends without the
     // watches and scans the rest of this read would take.
     if (inotifyService->mQueue->overflowed()) break;
+
+    if (suppressRootEvents && inotifyService->mTree->suppressesRootEvent(event->wd, event->mask,
+        position + sizeof(struct inotify_event) + event->len)) {
+      continue;
+    }
 
     bool hasRenameCookie = event->cookie != 0;
     #ifdef NSFW_FREEBSD_SYSTEM_INOTIFY

@@ -127,6 +127,8 @@ private:
   std::string mWatchedPath;
   std::string mWatchedKey;
   std::string mRealWatchedKey;
+  // The real path was found, and mRealWatchedKey is its key; else it is mWatchedKey.
+  bool mRealWatchedPathFound = false;
   std::vector<std::string> mExcludedKeys;
   ReportedDirectory mReportedDirectory;
   Links mLinks;

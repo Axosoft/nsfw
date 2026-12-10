@@ -101,6 +101,7 @@ SymlinkIndex::SymlinkIndex(const std::string &watchedPath, const std::vector<std
   mWatchedKey = comparable(mWatchedPath, mCaseSensitive);
   mRealWatchedKey = error ? mWatchedKey :
     comparable(withoutTrailingSeparators(toGeneric(fromPath(real))), mCaseSensitive);
+  mRealWatchedPathFound = !error;
   setExcludedPaths(excludedPaths);
 }
 
@@ -544,8 +545,12 @@ fs::path SymlinkIndex::resolveTarget(const fs::path &written, Link &link) const 
     }
 
     if (plain && checkedDirectory && !prefix.empty()) {
+      // Past the prefixes below a key, the loop stops at the real watched path or, unless its last name is a dot one,
+      // at the watched path. Their real path is the one the constructor found, which spelled() relies on already:
+      // looking it up again would take a realpath() for each symlink in the tree.
       std::error_code error;
-      const fs::path base = fs::canonical(prefix, error);
+      const fs::path base = mRealWatchedPathFound && (prefix == mRealWatchedKey || prefix == mWatchedKey) ?
+        fs::path(mRealWatchedKey) : fs::canonical(prefix, error);
       if (!error) {
         // The remaining path was already checked for symlinks.
         if (base.native() == prefix) return normal;

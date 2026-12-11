@@ -12,8 +12,8 @@
 
 - On Linux, directory watchers start faster on large trees, since each directory is looked up fewer times while it is
   scanned.
-- Directory watchers share paths in the symbolic link index. On Linux, startup also needs fewer filesystem
-  lookups to resolve links whose parent path contains ordinary directories.
+- Directory watchers share paths in the symbolic link index and store each link in less memory. On Linux, startup
+  also needs fewer filesystem lookups to resolve links whose parent path contains ordinary directories.
 - Queued file and directory events use less memory during bursts. Only rename events store a destination path.
 - Matching literal rules in `.gitignore` and `excludedPatterns` uses less CPU on case-sensitive filesystems.
 

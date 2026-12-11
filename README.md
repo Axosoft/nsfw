@@ -340,6 +340,20 @@ created, copied or moved in. A move between directories inside the watched one i
 macOS. On Windows that move is reported as `DELETED` and `CREATED`, followed by `CREATED` events for the directory's
 visible contents.
 
+On Linux, a write through a descriptor opened under a name that was then removed, or replaced by a file renamed over
+it, is not reported: that name no longer exists, or now names another file. This holds even when the file keeps
+another hard link, whose content then changes without an event, as no event was reported under that link before
+either. Writes through the names the file still has, another hard link or the name it was moved to, are reported as
+before.
+
+Truncating the file or changing its attributes through the old descriptor (`ftruncate()`, `fchmod()`) can still
+produce `MODIFIED` under the old name for a directory watcher. If a single-file watcher has already reported
+`DELETED` and still considers the name absent, it reports the next such change as `CREATED`. It then considers the
+name present and reports later changes as `MODIFIED`.
+
+On NFS, unlinking an open file can rename it to a hidden `.nfs…` name. Directory watchers can continue to report
+writes under that name.
+
 Event are enumerated by the nsfw.actions enumeration
 ```js
 nsfw.actions = {

@@ -5,6 +5,7 @@
 #include <memory>
 #include <deque>
 #include <functional>
+#include <map>
 #include <vector>
 #include <mutex>
 #include <atomic>
@@ -101,6 +102,11 @@ public:
   bool overflowed();
   void resetOverflow();
 
+  // Drops a modification of a path whose creation or modification, of an entry of the same kind, is still queued: it
+  // goes out with that one anyway. A creation, removal or rename of the path or of a directory above it ends that, so
+  // a modification is never folded into one of an earlier entry at the path. Set before the watcher starts.
+  void setCoalescing(bool coalescing);
+
   // What wakes the delivery thread of the run that watches, which sleeps until one of them comes instead of checking
   // on a timer. WAKE_EVENTS comes with every event queued, or once a hold of them is released, WAKE_FLUSH along with
   // it once a flush is due, see flushDue(), WAKE_ERROR from the watcher when it records an error or from the queue
@@ -145,12 +151,22 @@ private:
   struct Dropped {
     std::deque<std::unique_ptr<Event>> queued;
     std::vector<std::vector<std::unique_ptr<Event>>> batches;
+    std::map<std::string, PathFilter::Kind> coalescible;
   };
   void dropLocked(Dropped &dropped);
   uint64_t epoch() const { return mEpoch; }
   // What dequeueAll() takes: the events that aren't held.
   std::size_t deliverableLocked() const { return mHolding ? mHeldFrom : queue.size(); }
   bool flushDueLocked() const;
+  bool coalescedLocked(
+    const EventType type,
+    const std::string &fromDirectory,
+    const std::string &fromFile,
+    const std::string &toDirectory,
+    const std::string &toFile,
+    PathFilter::Kind kind
+  );
+  void forgetCoalescibleLocked(std::string &path);
   void push(
     uint64_t epoch,
     const EventType type,
@@ -174,6 +190,12 @@ private:
   std::size_t mInFlight = 0;
   // The batches dequeued, in order, until JavaScript takes them or a clear() drops them.
   std::deque<std::weak_ptr<EventBatch>> mBatches;
+  // Under mutex. With coalescing, the kind of the last creation or modification queued at each path, until a dequeue
+  // or a structural change at or above the path. Ordered, so the paths below one are a range.
+  bool mCoalescing = false;
+  std::map<std::string, PathFilter::Kind> mCoalescible;
+  // Where the path of an event is joined, so looking one up allocates nothing.
+  std::string mCoalescingPath;
   // Written under mutex; read without it by enqueue(), which skips the work of a run that has lost events.
   std::atomic<bool> mOverflowed{false};
   std::mutex mutex;

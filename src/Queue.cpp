@@ -34,6 +34,7 @@ void EventQueue::clear() {
 // inherit them. A batch JavaScript has taken counts until it is done with it.
 void EventQueue::dropLocked(Dropped &dropped) {
   dropped.queued.swap(queue);
+  dropped.coalescible.swap(mCoalescible);
   mHeldFrom = 0;
   for (auto &weakBatch : mBatches) {
     auto batch = weakBatch.lock();
@@ -81,6 +82,7 @@ std::unique_ptr<Event> EventQueue::dequeue() {
     return nullptr;
   }
   if (mHolding) --mHeldFrom;
+  mCoalescible.clear();
 
   auto &front = queue.front();
   auto retVal = std::move(front);
@@ -90,11 +92,16 @@ std::unique_ptr<Event> EventQueue::dequeue() {
 }
 
 std::shared_ptr<EventBatch> EventQueue::dequeueAll() {
+  // Freed once the lock is released: as many paths as events queued.
+  decltype(mCoalescible) coalescible;
   std::lock_guard<std::mutex> lock(mutex);
   const auto queueSize = deliverableLocked();
   if (queueSize == 0) {
     return nullptr;
   }
+  // The modifications that follow go out in a later batch. Also forgets the events still held, which is only
+  // conservative.
+  coalescible.swap(mCoalescible);
 
   auto batch = std::make_shared<EventBatch>();
   for (size_t i = 0; i < queueSize; ++i) {
@@ -157,6 +164,76 @@ bool EventQueue::overflowed() {
 void EventQueue::resetOverflow() {
   std::lock_guard<std::mutex> lock(mutex);
   mOverflowed = false;
+}
+
+void EventQueue::setCoalescing(bool coalescing) {
+  std::lock_guard<std::mutex> lock(mutex);
+  mCoalescing = coalescing;
+}
+
+#if defined(_WIN32)
+static constexpr char SEPARATOR = '\\';
+#else
+static constexpr char SEPARATOR = '/';
+#endif
+
+// Joined as the watchers join a name to its directory, so that the paths below an entry start with its path and a
+// separator.
+static void joinPath(std::string &path, const std::string &directory, const std::string &file) {
+  path.assign(directory);
+  if (file.empty()) return;
+  if (!path.empty() && path.back() != SEPARATOR) path += SEPARATOR;
+  path += file;
+}
+
+// Paths are compared as reported. Whatever kind the event tells, the entry at the path may now be another one, and the
+// paths below it lead elsewhere: a symlink to a directory is a FILE.
+void EventQueue::forgetCoalescibleLocked(std::string &path) {
+  mCoalescible.erase(path);
+  const std::size_t length = path.size();
+  if (path.empty() || path.back() != SEPARATOR) path += SEPARATOR;
+  // The paths that start with path and a separator: up to the character that follows the separator.
+  const auto below = mCoalescible.lower_bound(path);
+  ++path.back();
+  mCoalescible.erase(below, mCoalescible.lower_bound(path));
+  --path.back();
+  path.resize(length);
+}
+
+// Whether the event adds nothing to one still queued. Otherwise notes what it changes.
+bool EventQueue::coalescedLocked(
+  const EventType type,
+  const std::string &fromDirectory,
+  const std::string &fromFile,
+  const std::string &toDirectory,
+  const std::string &toFile,
+  PathFilter::Kind kind
+) {
+  std::string &path = mCoalescingPath;
+  joinPath(path, fromDirectory, fromFile);
+  switch (type) {
+    case MODIFIED: {
+      const auto [entry, added] = mCoalescible.try_emplace(path, kind);
+      if (added) return false;
+      // Held events keep every one: releaseEvents() pairs the last one queued, a removal, with its replacement.
+      if (entry->second == kind && !mHolding) return true;
+      entry->second = kind;
+      return false;
+    }
+    case CREATED:
+      forgetCoalescibleLocked(path);
+      mCoalescible.emplace(path, kind);
+      return false;
+    case DELETED:
+      forgetCoalescibleLocked(path);
+      return false;
+    case RENAMED:
+      forgetCoalescibleLocked(path);
+      joinPath(path, toDirectory, toFile);
+      forgetCoalescibleLocked(path);
+      return false;
+  }
+  return false;
 }
 
 void EventQueue::enqueue(
@@ -311,6 +388,8 @@ void EventQueue::push(
   {
     std::lock_guard<std::mutex> lock(mutex);
     if (mPaused || epoch != mEpoch || mOverflowed) return;
+    // Neither counts towards maxQueuedEvents nor wakes the delivery thread: the event it goes out with did.
+    if (mCoalescing && coalescedLocked(type, fromDirectory, fromFile, toDirectory, toFile, kind)) return;
     if (queue.size() + mInFlight >= mMaxQueuedEvents) {
       // The run ends with an error: what waits for JavaScript only goes to be dropped.
       mOverflowed = overflowed = true;

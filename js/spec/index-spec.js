@@ -2111,6 +2111,213 @@ describe('Node Sentinel File Watcher', function() {
     });
   });
 
+  // Writes through a descriptor whose name was removed or replaced are not reported under that name, which no longer
+  // exists or names another file. The names a file still has are reported as before.
+  (process.platform === 'linux' ? describe : describe.skip)('Writes through descriptors of removed names', function() {
+    const { CREATED, DELETED, MODIFIED, RENAMED } = nsfw.actions;
+    const inPath = () => path.join(workDir, 'test1');
+    const otherPath = () => path.join(workDir, 'test2');
+    const descriptors = [];
+
+    async function watchTree(watchPath = workDir) {
+      const events = [];
+      const watch = await nsfw(watchPath, batch => events.push(...batch), { debounceMS: DEBOUNCE });
+      return { watch, events };
+    }
+
+    function open(filePath, flags = 'a') {
+      const fd = fs.openSync(filePath, flags);
+      descriptors.push(fd);
+      return fd;
+    }
+
+    const write = (fd, data = 'written') => fs.writeSync(fd, data);
+    const about = (directory, file) => event => event.directory === directory && event.file === file;
+    const assertModified = (events, directory, file) => assert.ok(events.length > 0 &&
+      events.every(event => event.action === MODIFIED && about(directory, file)(event)), JSON.stringify(events));
+
+    // Runs act() and returns the events reported for it: the barrier after it is reported after all of them.
+    async function eventsOf(events, act) {
+      const offset = events.length;
+      await act();
+      await barrier(events, workDir);
+      return events.slice(offset).filter(event => !(event.directory === workDir && event.file?.startsWith('barrier-')));
+    }
+
+    afterEach(function() {
+      descriptors.splice(0).forEach(fd => fs.closeSync(fd));
+    });
+
+    it('reports a removal, and no write after it through a descriptor still open', async function() {
+      const filePath = path.join(inPath(), 'testing1.file');
+      const fd = open(filePath);
+      const { watch, events } = await watchTree();
+      try {
+        await watch.start();
+        await fsp.unlink(filePath);
+        await waitForEvent(events, event => event.action === DELETED && about(inPath(), 'testing1.file')(event),
+          'removal of testing1.file');
+        assert.deepStrictEqual(await eventsOf(events, () => {
+          for (let i = 0; i < 100; i++) {
+            write(fd);
+          }
+        }), []);
+      } finally {
+        await watch.stop();
+      }
+    });
+
+    // Truncation and attribute changes reach inotify without the path IN_EXCL_UNLINK is checked against.
+    it('reports truncating and changing the mode through a descriptor of a removed name under that name',
+      async function() {
+        const filePath = path.join(inPath(), 'testing1.file');
+        const fd = open(filePath);
+        const { watch, events } = await watchTree();
+        try {
+          await watch.start();
+          await fsp.unlink(filePath);
+          await waitForEvent(events, event => event.action === DELETED && about(inPath(), 'testing1.file')(event),
+            'removal of testing1.file');
+          for (const change of [() => fs.ftruncateSync(fd, 0), () => fs.fchmodSync(fd, 0o600)]) {
+            assertModified(await eventsOf(events, change), inPath(), 'testing1.file');
+          }
+        } finally {
+          await watch.stop();
+        }
+      });
+
+    it('reports writes to a file created again under the name, but not to the removed one', async function() {
+      const filePath = path.join(inPath(), 'testing1.file');
+      const removed = open(filePath);
+      const { watch, events } = await watchTree();
+      try {
+        await watch.start();
+        const created = await eventsOf(events, async () => {
+          await fsp.unlink(filePath);
+          await fsp.writeFile(filePath, 'created again');
+        });
+        assert.deepStrictEqual(created.filter(event => event.action !== MODIFIED).map(event => event.action),
+          [DELETED, CREATED], JSON.stringify(created));
+        const recreated = open(filePath);
+        assert.deepStrictEqual(await eventsOf(events, () => write(removed)), []);
+        const late = await eventsOf(events, () => write(recreated));
+        assertModified(late, inPath(), 'testing1.file');
+      } finally {
+        await watch.stop();
+      }
+    });
+
+    it('reports writes to a file renamed over the name, through its descriptor opened under its old name',
+      async function() {
+        const filePath = path.join(inPath(), 'testing1.file');
+        const temporary = path.join(inPath(), 'testing1.file.tmp');
+        const replaced = open(filePath);
+        const { watch, events } = await watchTree();
+        try {
+          await watch.start();
+          const replacement = open(temporary, 'w');
+          write(replacement, 'saved atomically');
+          await fsp.rename(temporary, filePath);
+          await waitForEvent(events, event => event.action === RENAMED && event.newFile === 'testing1.file',
+            'rename onto testing1.file');
+          assert.deepStrictEqual(await eventsOf(events, () => write(replaced)), []);
+          const late = await eventsOf(events, () => write(replacement));
+          assertModified(late, inPath(), 'testing1.file');
+        } finally {
+          await watch.stop();
+        }
+      });
+
+    it('reports writes through the names left to a hard-linked file, in its directory and another', async function() {
+      const filePath = path.join(inPath(), 'testing1.file');
+      const sibling = path.join(inPath(), 'sibling.link');
+      const elsewhere = path.join(otherPath(), 'elsewhere.link');
+      await fsp.link(filePath, sibling);
+      await fsp.link(filePath, elsewhere);
+      const removed = open(filePath);
+      const throughSibling = open(sibling);
+      const throughElsewhere = open(elsewhere);
+      const { watch, events } = await watchTree();
+      try {
+        await watch.start();
+        await fsp.unlink(filePath);
+        await waitForEvent(events, event => event.action === DELETED && about(inPath(), 'testing1.file')(event),
+          'removal of testing1.file');
+        assert.deepStrictEqual(await eventsOf(events, () => write(removed)), []);
+        const late = await eventsOf(events, () => {
+          write(throughSibling);
+          write(throughElsewhere);
+        });
+        assert.ok(late.some(about(inPath(), 'sibling.link')) && late.some(about(otherPath(), 'elsewhere.link')) &&
+          late.every(event => event.action === MODIFIED &&
+            (about(inPath(), 'sibling.link')(event) || about(otherPath(), 'elsewhere.link')(event))),
+        JSON.stringify(late));
+      } finally {
+        await watch.stop();
+      }
+    });
+
+    it('reports writes to a file moved to another directory under its new path', async function() {
+      const filePath = path.join(inPath(), 'testing1.file');
+      const moved = path.join(otherPath(), 'moved.file');
+      const fd = open(filePath);
+      const { watch, events } = await watchTree();
+      try {
+        await watch.start();
+        await fsp.rename(filePath, moved);
+        await waitForEvent(events, event => event.action === RENAMED && event.newFile === 'moved.file',
+          'move of testing1.file');
+        const late = await eventsOf(events, () => write(fd));
+        assertModified(late, otherPath(), 'moved.file');
+      } finally {
+        await watch.stop();
+      }
+    });
+
+    it('reports no write through a descriptor of a watched file removed', async function() {
+      const filePath = path.join(inPath(), 'testing1.file');
+      const fd = open(filePath);
+      const { watch, events } = await watchTree(filePath);
+      try {
+        await watch.start();
+        await fsp.unlink(filePath);
+        await waitForEvent(events, event => event.action === DELETED, 'removal of testing1.file');
+        events.length = 0;
+        for (let i = 0; i < 100; i++) {
+          write(fd);
+        }
+        fs.closeSync(fs.openSync(filePath, 'w'));
+        await waitForEvent(events, event => event.action === CREATED, 'creation of testing1.file');
+        // A stale write could itself have delivered CREATED. The second removal is after the real creation.
+        await fsp.unlink(filePath);
+        await waitForEvent(events, event => event.action === DELETED, 'removal of the recreated testing1.file');
+        assert.deepStrictEqual(events.map(event => event.action), [CREATED, DELETED], JSON.stringify(events));
+      } finally {
+        await watch.stop();
+      }
+    });
+
+    it('reports metadata changes through the old descriptor after a single-file watcher reports deletion',
+      async function() {
+        const filePath = path.join(inPath(), 'testing1.file');
+        const fd = open(filePath);
+        const { watch, events } = await watchTree(filePath);
+        try {
+          await watch.start();
+          await fsp.unlink(filePath);
+          await waitForEvent(events, event => event.action === DELETED, 'removal of testing1.file');
+          fs.ftruncateSync(fd, 0);
+          await waitForEvent(events, event => event.action === CREATED, 'truncation after the reported removal');
+          fs.fchmodSync(fd, 0o600);
+          await waitForEvent(events, event => event.action === MODIFIED, 'mode change after the reported creation');
+          assert.deepStrictEqual(events.map(event => event.action), [DELETED, CREATED, MODIFIED],
+            JSON.stringify(events));
+        } finally {
+          await watch.stop();
+        }
+      });
+  });
+
   describe('Pausing', function () {
     it('can pause and resume event reporting', async function () {
       const inPath = path.resolve(workDir, 'test2', 'folder2');

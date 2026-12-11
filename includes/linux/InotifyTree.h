@@ -179,7 +179,16 @@ private:
   private:
     // IN_MASK_ADD: a path that leads to a directory already watched (the watched path, through a symlink, say) adds to
     // that watch's mask instead of replacing it, which would drop the IN_MOVE_SELF of the watched path's own.
+    // IN_EXCL_UNLINK: a write through a descriptor whose name was removed or replaced would be reported under that
+    // name, which no longer exists or now names another file. It is Linux's; FreeBSD's inotify and libinotify go
+    // without it.
+#ifdef __linux__
+    static const int EXCLUDE_UNLINKED = IN_EXCL_UNLINK;
+#else
+    static const int EXCLUDE_UNLINKED = 0;
+#endif
     static const int ATTRIBUTES = IN_MASK_ADD
+                                | EXCLUDE_UNLINKED
                                 | IN_ATTRIB
                                 | IN_CREATE
                                 | IN_DELETE

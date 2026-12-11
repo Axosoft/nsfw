@@ -86,6 +86,7 @@
                     "NSFW_TEST_SLOW_<!(node -p process.env.NSFW_TEST_SLOW)"
                 ],
                 "sources": [
+                    "src/linux/InotifyDispatch.cpp",
                     "src/linux/InotifyEventLoop.cpp",
                     "src/linux/InotifyTree.cpp",
                     "src/linux/InotifyService.cpp"

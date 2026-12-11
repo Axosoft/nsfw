@@ -1,4 +1,7 @@
 #include "../includes/NSFW.h"
+#if defined(NSFW_TEST_SLOW_1) && (defined(__linux__) || defined(__FreeBSD__))
+#include "../includes/linux/InotifyDispatch.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -948,6 +951,76 @@ static Napi::Value IsLocalGitignorePath(const Napi::CallbackInfo &info) {
 }
 #endif
 
+#if defined(NSFW_TEST_SLOW_1) && (defined(__linux__) || defined(__FreeBSD__))
+// Lets js/spec/slow/inotify-dispatch-spec.js replay on an InotifyDispatch what the kernel can't be made to do, such as
+// giving a watch the descriptor of one just removed. Takes the operations to run in order, each an array of a name
+// and its arguments, then the first and the last descriptor the dispatch gives for a watch a subscriber didn't add;
+// returns what each operation returned.
+static Napi::Value RunInotifyDispatch(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  const Napi::Array operations = info[0].As<Napi::Array>();
+  InotifyDispatch dispatch(info[1].As<Napi::Number>().Int32Value(), info[2].As<Napi::Number>().Int32Value());
+  Napi::Array results = Napi::Array::New(env, operations.Length());
+  for (uint32_t i = 0; i < operations.Length(); ++i) {
+    const Napi::Array operation = operations.Get(i).As<Napi::Array>();
+    const std::string name = operation.Get(0u).As<Napi::String>().Utf8Value();
+    const auto argument = [&operation](uint32_t index) {
+      return operation.Get(index).As<Napi::Number>().Int64Value();
+    };
+    // The first argument of the operations on a subscriber, and on a kernel watch.
+    const auto subscriber = [&argument]() { return static_cast<InotifyDispatch::Subscriber>(argument(1)); };
+    const auto kernelDescriptor = [&argument]() { return static_cast<int>(argument(1)); };
+    Napi::Value result = env.Null();
+    if (name == "subscribe") {
+      result = Napi::Number::New(env, dispatch.subscribe());
+    } else if (name == "unsubscribe") {
+      dispatch.unsubscribe(subscriber());
+    } else if (name == "add") {
+      result = Napi::Number::New(env,
+        dispatch.add(subscriber(), static_cast<int>(argument(2)), static_cast<uint32_t>(argument(3))));
+    } else if (name == "remove") {
+      const InotifyDispatch::Removal removal = dispatch.remove(subscriber(), static_cast<int>(argument(2)));
+      if (removal.kernelDescriptor != -1) {
+        Napi::Object removed = Napi::Object::New(env);
+        removed.Set("kernelDescriptor", removal.kernelDescriptor);
+        removed.Set("last", removal.last);
+        result = removed;
+      }
+    } else if (name == "removalQueued") {
+      dispatch.removalQueued(kernelDescriptor());
+    } else if (name == "route") {
+      std::vector<InotifyDispatch::Delivery> deliveries;
+      dispatch.route(kernelDescriptor(), static_cast<uint32_t>(argument(2)), deliveries);
+      Napi::Array routed = Napi::Array::New(env, deliveries.size());
+      for (uint32_t delivery = 0; delivery < deliveries.size(); ++delivery) {
+        Napi::Array pair = Napi::Array::New(env, 2);
+        pair.Set(0u, deliveries[delivery].subscriber);
+        pair.Set(1u, deliveries[delivery].descriptor);
+        routed.Set(delivery, pair);
+      }
+      result = routed;
+    } else if (name == "leave") {
+      std::vector<int> unwatched;
+      const bool more = dispatch.leave(subscriber(), static_cast<size_t>(argument(2)), unwatched);
+      Napi::Array released = Napi::Array::New(env, unwatched.size());
+      for (uint32_t watch = 0; watch < unwatched.size(); ++watch) {
+        released.Set(watch, unwatched[watch]);
+      }
+      Napi::Object left = Napi::Object::New(env);
+      left.Set("more", more);
+      left.Set("unwatched", released);
+      result = left;
+    } else if (name == "subscribers") {
+      result = Napi::Number::New(env, static_cast<double>(dispatch.subscribers()));
+    } else {
+      throw Napi::Error::New(env, "Unknown operation: " + name);
+    }
+    results.Set(i, result);
+  }
+  return results;
+}
+#endif
+
 Napi::Value NSFW::InstanceCount(const Napi::CallbackInfo &info) {
   return Napi::Number::New(info.Env(), instanceCount);
 }
@@ -989,6 +1062,13 @@ Napi::Object NSFW::Init(Napi::Env env, Napi::Object exports) {
       "NSFW_TEST_SLOW",
       Napi::Boolean::New(env, true)
     ));
+    #if defined(__linux__) || defined(__FreeBSD__)
+      nsfwConstructor.DefineProperty(Napi::PropertyDescriptor::Function(
+        "runInotifyDispatch",
+        &RunInotifyDispatch,
+        napi_static
+      ));
+    #endif
   #endif
 
   #ifdef NSFW_TEST_FAULTS_1

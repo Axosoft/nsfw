@@ -3,13 +3,17 @@ import path = require('path');
 
 type Implementation = nsfw.NSFW;
 
+type OptionalNativeOptions = 'nativeBinding' | 'maxQueuedEvents' | 'coalesceEvents' | 'errorCallback' |
+  'gitignoreConfig';
+
 interface NativeBinding {
   // recursive: internal, false only reports the entries of watchPath itself, and follows no symlink. Defaults to true.
   new (watchPath: string, eventCallback: EventCallback,
-    options: Required<Omit<nsfw.Options, 'nativeBinding' | 'maxQueuedEvents' | 'errorCallback' | 'gitignoreConfig'>> & {
+    options: Required<Omit<nsfw.Options, OptionalNativeOptions>> & {
       gitignoreConfig?: nsfw.GitignoreConfig;
       recursive?: boolean;
       maxQueuedEvents?: number;
+      coalesceEvents?: boolean;
       errorCallback: (error: unknown, details?: nsfw.WatchErrorDetails) => void;
     }): Implementation;
   getAllocatedInstanceCount?: () => number;
@@ -660,7 +664,8 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   respectGitignore = false,
   gitignoreConfig,
   followFileSymlinks = false,
-  maxQueuedEvents
+  maxQueuedEvents,
+  coalesceEvents = false
 }: Partial<nsfw.Options> = {}): Promise<{ implementation: Implementation; context: PathContext }> {
   if (excludedPaths === undefined) {
     excludedPaths = [];
@@ -684,6 +689,9 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   }
   if (maxQueuedEvents !== undefined && !(Number.isSafeInteger(maxQueuedEvents) && maxQueuedEvents >= 1)) {
     throw new TypeError('maxQueuedEvents must be a positive integer.');
+  }
+  if (typeof coalesceEvents !== 'boolean') {
+    throw new TypeError('coalesceEvents must be a boolean.');
   }
   const NSFW = await resolveBinding(nativeBinding);
 
@@ -729,7 +737,8 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
         respectGitignore,
         ...(gitignoreConfig === undefined ? {} : { gitignoreConfig }),
         followFileSymlinks,
-        maxQueuedEvents
+        maxQueuedEvents,
+        coalesceEvents
       });
   } else if (stats.isFile()) {
     if (_errorCallback && typeof _errorCallback !== 'function') {
@@ -984,6 +993,15 @@ namespace nsfw {
      * watched file keeps the default and recovers from an overflow on its own. Defaults to 1000000.
      */
     maxQueuedEvents?: number;
+    /**
+     * Drops a `MODIFIED` event while an event of the same path and kind, `CREATED` or `MODIFIED`, waits to be
+     * delivered: that one goes out in the same batch, so a callback that reads the file sees the last write either
+     * way. A creation, removal or rename of the path, or of a directory above it, ends that, so a modification is
+     * never dropped for an event of another entry that had the path before; a file created and removed is still
+     * reported as both. Dropped events don't count towards `maxQueuedEvents`. See "Coalescing events" in the README.
+     * Only for a watched directory: a watched file reports the same events either way. Defaults to false.
+     */
+    coalesceEvents?: boolean;
   }
 
   /** The watcher class that nsfw's `.node` file exports. */

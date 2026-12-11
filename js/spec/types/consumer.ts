@@ -17,7 +17,8 @@ async function watch(): Promise<void> {
     respectGitignore: true,
     gitignoreConfig,
     followFileSymlinks: true,
-    maxQueuedEvents: 1000000
+    maxQueuedEvents: 1000000,
+    coalesceEvents: true
   };
   const watcher: nsfw.NSFW = await nsfw('/watched', (events: nsfw.FileChangeEvent[]) => {
     for (const event of events) {
@@ -107,6 +108,8 @@ async function watch(): Promise<void> {
   await nsfw('/watched');
   // @ts-expect-error Unknown options are rejected.
   await nsfw('/watched', () => {}, { debounce: 100 });
+  // @ts-expect-error coalesceEvents is a boolean.
+  await nsfw('/watched', () => {}, { coalesceEvents: 'yes' });
   // @ts-expect-error nativeBinding is a path or the loaded addon.
   await nsfw('/watched', () => {}, { nativeBinding: 1 });
   // @ts-expect-error Excludes files take an absolute path or null.

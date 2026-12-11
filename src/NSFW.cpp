@@ -480,6 +480,15 @@ NSFW::NSFW(const Napi::CallbackInfo &info):
         std::min<uint64_t>(static_cast<uint64_t>(maxQueuedEvents), SIZE_MAX)));
     }
 
+    // coalesceEvents
+    Napi::Value maybeCoalesceEvents = options["coalesceEvents"];
+    if (options.Has("coalesceEvents") && !maybeCoalesceEvents.IsBoolean()) {
+      throw Napi::TypeError::New(env, "options.coalesceEvents must be a boolean.");
+    }
+    if (maybeCoalesceEvents.IsBoolean()) {
+      mQueue->setCoalescing(maybeCoalesceEvents.As<Napi::Boolean>().Value());
+    }
+
     // followFileSymlinks
     Napi::Value maybeFollowFileSymlinks = options["followFileSymlinks"];
     if (options.Has("followFileSymlinks") && !maybeFollowFileSymlinks.IsBoolean()) {

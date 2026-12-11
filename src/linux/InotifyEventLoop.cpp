@@ -11,15 +11,27 @@ InotifyEventLoop::InotifyEventLoop(
   mInotifyService(inotifyService)
 {
   if (pipe2(mWakePipe, O_CLOEXEC | O_NONBLOCK) == -1) return;
+  // The scan of a directory tree created or moved in recurses once per level on this thread, and musl's default stack
+  // is 128 KiB: at least glibc's usual 8 MiB, which libuv also gives the thread that runs the first scan.
+  const size_t stackSize = 8 * 1024 * 1024;
+  pthread_attr_t attributes;
+  bool sized = pthread_attr_init(&attributes) == 0;
+  size_t defaultSize = 0;
+  if (sized && (pthread_attr_getstacksize(&attributes, &defaultSize) != 0 ||
+    (defaultSize < stackSize && pthread_attr_setstacksize(&attributes, stackSize) != 0))) {
+    pthread_attr_destroy(&attributes);
+    sized = false;
+  }
   mStarted = !pthread_create(
     &mEventLoop,
-    NULL,
+    sized ? &attributes : NULL,
     [](void *eventLoop)->void * {
       ((InotifyEventLoop *)eventLoop)->work();
       return NULL;
     },
     (void *)this
   );
+  if (sized) pthread_attr_destroy(&attributes);
     if (mStarted) { mLoopingSemaphore.wait(); }
 }
 

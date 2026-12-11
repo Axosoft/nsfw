@@ -3258,11 +3258,12 @@ bool InotifyTree::InotifyNode::createChild(const std::string &fullPath, const st
     InotifyNode *startedChild = child.release();
     if (PHYSICAL_DIRECTORY_EXCLUSIONS && throughSymlink) {
       // Also with no excluded path yet: once the symlink dangles, where it led can't be asked anymore, and a later
-      // update may exclude where its directory went. One lookup for each directory held at a symlink.
-      char physical[PATH_MAX];
-      if (linkTarget.empty() && realpath(path.c_str(), physical) != NULL &&
-        leadsTo(physical, false, file.st_dev, file.st_ino)) {
-        linkTarget = physical;
+      // update may exclude where its directory went. One lookup for each directory held at a symlink. Allocated: a
+      // PATH_MAX buffer would stay in this frame through the scan of every directory below, on a thread stack that
+      // may be 128 KiB (musl).
+      std::unique_ptr<char, decltype(&free)> physical(linkTarget.empty() ? realpath(path.c_str(), NULL) : NULL, &free);
+      if (physical && leadsTo(physical.get(), false, file.st_dev, file.st_ino)) {
+        linkTarget = physical.get();
       }
       mTree->mLinkNodes[startedChild] = { std::move(linkTarget), false };
     }

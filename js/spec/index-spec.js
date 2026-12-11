@@ -1949,6 +1949,30 @@ describe('Node Sentinel File Watcher', function() {
         }
       });
 
+      // The scan of a tree moved in recurses once per level on the watcher's own thread, whose default stack is 128 KiB
+      // on musl: there, a tree more than about 20 levels deep crashed the process.
+      it('watches every level of a deeply nested tree moved in', async function() {
+        const inPath = path.join(workDir, 'test4');
+        const levels = Array(200).fill('d');
+        await mkdirp(path.join(workDir, 'test5', ...levels));
+        const events = [];
+        let watch = await nsfw(inPath, batch => events.push(...batch), { debounceMS: DEBOUNCE });
+
+        try {
+          await watch.start();
+          const watches = countInotifyWatches();
+          await fsp.rename(path.join(workDir, 'test5', 'd'), path.join(inPath, 'd'));
+          await watchCountReaches(watches + levels.length);
+          const deepest = path.join(inPath, ...levels);
+          await fsp.writeFile(path.join(deepest, 'deepest.file'), 'Deepest');
+          await waitForEvent(events, event => event.action === nsfw.actions.CREATED && event.directory === deepest &&
+            event.file === 'deepest.file', 'creation of deepest.file');
+        } finally {
+          await watch.stop();
+          watch = null;
+        }
+      });
+
     }
 
     for (const how of ['moved', 'copied']) {

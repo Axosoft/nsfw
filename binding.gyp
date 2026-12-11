@@ -86,7 +86,9 @@
                     "NSFW_TEST_SLOW_<!(node -p process.env.NSFW_TEST_SLOW)"
                 ],
                 "sources": [
+                    "src/linux/InotifyDispatch.cpp",
                     "src/linux/InotifyEventLoop.cpp",
+                    "src/linux/InotifyHub.cpp",
                     "src/linux/InotifyTree.cpp",
                     "src/linux/InotifyService.cpp"
                 ],
@@ -120,7 +122,8 @@
             }],
             ["OS=='freebsd'", {
                 "variables": {
-                    "has_system_inotify": "<!(node -p \"Number(require('fs').existsSync('/usr/include/sys/inotify.h'))\")"
+                    # Only FreeBSD libc provides inotify_add_watch_at. Probe the addon's C++ target and sysroot.
+                    "has_system_inotify": "<!(printf '%s\\n' '#include <sys/inotify.h>' 'int main() { return inotify_add_watch_at(-1, -1, \".\", 0); }' | ${CXX_target:-${CXX:-c++}} $CPPFLAGS $CXXFLAGS -x c++ - -o /dev/null $LDFLAGS >/dev/null 2>&1 && echo 1 || echo 0)"
                 },
                 "conditions": [
                     ["has_system_inotify==0", {

@@ -1,8 +1,6 @@
 #include "../../includes/linux/InotifyTree.h"
 #include <cstdio>
 #include <sys/stat.h>
-#include <poll.h>
-#include <sys/ioctl.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -181,23 +179,14 @@ static void eraseFromIndex(Index &index, const typename Index::key_type &key,
   }
 }
 
-InotifyTree::InotifyTree(int inotifyInstance, std::string path, const std::vector<std::string> &excludedPaths,
-  std::shared_ptr<PathFilter> filter, std::function<void()> errorRecorded, LinkFound linkFound):
+InotifyTree::InotifyTree(InotifySubscription &subscription, std::string path,
+  const std::vector<std::string> &excludedPaths, std::shared_ptr<PathFilter> filter,
+  std::function<void()> errorRecorded, LinkFound linkFound):
   mErrorRecorded(std::move(errorRecorded)),
-  mInotifyInstance(inotifyInstance),
+  mSubscription(subscription),
   mRoot(NULL),
   mFilter(std::move(filter)),
   mLinkFound(std::move(linkFound)) {
-  // The default, where /proc can't tell.
-  mMaxQueuedEvents = 16384;
-  FILE *maxQueuedEvents = fopen("/proc/sys/fs/inotify/max_queued_events", "r");
-  if (maxQueuedEvents != NULL) {
-    int value;
-    if (fscanf(maxQueuedEvents, "%d", &value) == 1 && value > 0) {
-      mMaxQueuedEvents = value;
-    }
-    fclose(maxQueuedEvents);
-  }
   std::string directory;
   std::string watchName;
   if (path.length() == 1 && path[0] == '/') {
@@ -428,23 +417,12 @@ InotifyTree::InotifyNode *InotifyTree::findMovedNode(int wd, const std::string &
   return holder != NULL && holder->isAtStaleLink() ? holder : NULL;
 }
 
-// How many bytes of events are waiting to be read, INT_MAX if some are but it can't be told how many.
-int InotifyTree::getQueuedBytes() {
-  int queuedBytes;
-  if (ioctl(mInotifyInstance, FIONREAD, &queuedBytes) == 0) {
-    return queuedBytes;
-  }
-  // Where FIONREAD isn't supported. Unlike ioctl(), poll() is a cancellation point; with the lock held, the unwinding
-  // releases it.
-  pollfd queued = { mInotifyInstance, POLLIN, 0 };
-  int ready;
-  do {
-    ready = poll(&queued, 1, 0);
-  } while (ready == -1 && errno == EINTR);
-  if (ready < 0 || (queued.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-    setError({"Cannot inspect inotify event queue"});
-  }
-  return ready == 0 ? 0 : INT_MAX;
+// How many bytes of events are waiting to be read, with everything the kernel queued so far among them.
+size_t InotifyTree::getQueuedBytes() {
+  size_t bytes;
+  WatchError error;
+  if (!mSubscription.queuedBytes(bytes, error)) setError(error);
+  return bytes;
 }
 
 // Removes the kernel watches of the directories dropped from the tree. Each removal queues an IN_IGNORED event, and
@@ -456,9 +434,10 @@ int InotifyTree::getQueuedBytes() {
 // freeDroppedWatch().
 void InotifyTree::removeDroppedWatches(int eventsRead) {
   if (mDroppedWatches.empty() || mDeferred) return;
-  int queuedBytes = getQueuedBytes();
+  const size_t queuedBytes = getQueuedBytes();
   if (queuedBytes <= READ_SIZE) {
-    int budget = std::min(eventsRead / 2 + (queuedBytes == 0 ? DROPPED_WATCHES_PER_BATCH : 0), roomInQueue(queuedBytes));
+    int budget = std::min(eventsRead / 2 + (queuedBytes == 0 ? DROPPED_WATCHES_PER_BATCH : 0),
+      roomInQueue(queuedBytes, mSubscription.maxQueuedEvents()));
     budget = std::min(budget, mMarkerCredit);
     for (int removed = 0; removed < budget && !mDroppedWatches.empty();) {
       if (removeWatch(mDroppedWatches.begin()->first, 0)) {
@@ -522,13 +501,13 @@ bool InotifyTree::recordFilterScanFailure(int error, const std::string &path) {
 }
 
 // How many more events the queue takes, less a margin for other processes' events (a quarter of the queue at most, for
-// a small one): FIONREAD over the smallest event size counts the queued ones at most.
-int InotifyTree::roomInQueue(int queuedBytes) {
-  if (queuedBytes == INT_MAX) {
-    return 0;
-  }
-  int margin = std::min(QUEUE_MARGIN, mMaxQueuedEvents / 4);
-  return std::max(0, mMaxQueuedEvents - queuedBytes / (int)sizeof(struct inotify_event) - margin);
+// a small one): the queued bytes over the smallest event size count the queued ones at most.
+int InotifyTree::roomInQueue(size_t queuedBytes, int limit) {
+  if (queuedBytes == InotifySubscription::UNKNOWN_QUEUE_SIZE) return 0;
+  // A required removal at a measured limit of zero must still attempt its marker and signal events-lost.
+  const int capacity = std::max(1, limit - std::min(QUEUE_MARGIN, limit / 4));
+  const size_t events = queuedBytes / sizeof(struct inotify_event);
+  return events < static_cast<size_t>(capacity) ? capacity - static_cast<int>(events) : 0;
 }
 
 // Removes a dropped watch when the limit of watches is reached: they still count against it. An excluded directory's
@@ -537,9 +516,9 @@ int InotifyTree::roomInQueue(int queuedBytes) {
 // directories created at the limit doesn't fill it with the IN_IGNORED of a watch each, besides their own events.
 // Whether one was removed.
 bool InotifyTree::freeDroppedWatch() {
-  if (mDroppedWatches.empty() || roomInQueue(getQueuedBytes()) <= mMaxQueuedEvents / 2) {
-    return false;
-  }
+  if (mDroppedWatches.empty()) return false;
+  const int limit = mSubscription.maxQueuedEvents();
+  if (roomInQueue(getQueuedBytes(), limit) <= limit / 2) return false;
   int wd = mDroppedWatches.begin()->first;
   int looked = 0;
   for (auto dropped = mDroppedWatches.begin(); dropped != mDroppedWatches.end() && looked < DROPPED_WATCHES_PER_BATCH;
@@ -560,7 +539,7 @@ bool InotifyTree::removeWatch(int wd, uint64_t marker) {
     return false;
   }
   mDroppedWatches.erase(dropped);
-  bool queued = inotify_rm_watch(mInotifyInstance, wd) == 0;
+  bool queued = mSubscription.removeWatch(wd) == 0;
   mRemovedWatches[wd] = { queued ? ++mLastRemoval : 0, queued ? marker : 0 };
   return queued;
 }
@@ -836,7 +815,7 @@ void InotifyTree::finishRead(int eventsRead, size_t bytesRead) {
     mMarkerCredit = mMarkerBatch;
     return;
   }
-  int queued = getQueuedBytes();
+  const size_t queued = getQueuedBytes();
   mMarkerCredit = queued == 0 ? mMarkerBatch : std::min(mMarkerBatch, std::max(1, eventsRead / 2));
   if (!mRemovedWatches.empty() && queued == 0) {
     mRemovedWatches.clear();
@@ -933,12 +912,13 @@ void InotifyTree::deferChangedEntry(ChangedEntry entry) {
 void InotifyTree::retryChangedEntry() {
   if (mChangedEntries.empty()) return;
   // Only the reader samples this prefix, between dispatched reads. Later events cannot extend it.
-  // Where FIONREAD is unavailable, a later removal marker or an empty queue also ends the prefix.
   auto &first = mChangedEntries.front();
   if (mReadRemoval <= first.afterRemoval && (!first.afterBytes || mBytesHandled < first.afterBytes)) {
-    int queued = getQueuedBytes();
+    const size_t queued = getQueuedBytes();
     if (queued != 0) {
-      if (!first.afterBytes && queued != INT_MAX) first.afterBytes = mBytesHandled + queued;
+      if (!first.afterBytes && queued != InotifySubscription::UNKNOWN_QUEUE_SIZE) {
+        first.afterBytes = mBytesHandled + queued;
+      }
       return;
     }
   }
@@ -990,7 +970,7 @@ void InotifyTree::settleFound() {
       mFound.clear();
       break;
     }
-    if (mMarkerCredit == 0 || roomInQueue(getQueuedBytes()) == 0) {
+    if (mMarkerCredit == 0 || roomInQueue(getQueuedBytes(), mSubscription.maxQueuedEvents()) == 0) {
 #ifdef NSFW_TEST_SLOW_1
       if (mMarkerBatch == 1) {
         int signal = open((mWatchedPath + ".nsfw-test-one-marker").c_str(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -1090,9 +1070,10 @@ void InotifyTree::startRead(size_t bytesRead) {
 // Position just after the current read and everything still queued, or zero when unknown or already handled.
 // A filter scan between a read and its handling can miss that read, shortening the prefix.
 uint64_t InotifyTree::queuedThrough() {
-  int queued = getQueuedBytes();
-  uint64_t until = mBytesTaken + queued;
-  return queued == INT_MAX || until <= mBytesHandled ? 0 : until;
+  const size_t queued = getQueuedBytes();
+  if (queued == InotifySubscription::UNKNOWN_QUEUE_SIZE) return 0;
+  const uint64_t until = mBytesTaken + queued;
+  return until <= mBytesHandled ? 0 : until;
 }
 
 void InotifyTree::forgetScanReport(int wd, const std::string &name) {
@@ -3523,7 +3504,7 @@ bool InotifyTree::InotifyNode::rewatch(uint64_t marker, int &replaced) {
   mTree->mQuarantined.erase(old);
   mTree->mScanReports.erase(old);
   replaced = 0;
-  if (inotify_rm_watch(mTree->mInotifyInstance, old) == 0) {
+  if (mTree->mSubscription.removeWatch(old) == 0) {
     mTree->mRemovedWatches[old] = { ++mTree->mLastRemoval, marker };
     replaced = old;
   }
@@ -3572,15 +3553,20 @@ bool InotifyTree::InotifyNode::foundByExclusionUpdate() const {
 // Adds this node's watch, removing dropped watches while the limit of watches is reached, see
 // InotifyTree::freeDroppedWatch(). The watch descriptor, or -1 with errno set.
 int InotifyTree::InotifyNode::addWatch(int attributes, const std::string &fullPath) {
-  int watchDescriptor = inotify_add_watch(mTree->mInotifyInstance, fullPath.c_str(), attributes);
-  while (watchDescriptor == -1 && errno == ENOSPC) {
-    if (!mTree->freeDroppedWatch()) {
-      errno = ENOSPC;
-      break;
+  WatchError streamError;
+  for (;;) {
+    const int descriptor = mTree->mSubscription.addWatch(fullPath.c_str(), attributes, streamError);
+    if (descriptor != -1) return descriptor;
+    if (!streamError.message.empty()) {
+      mTree->setError(streamError);
+      errno = EIO;
+      return -1;
     }
-    watchDescriptor = inotify_add_watch(mTree->mInotifyInstance, fullPath.c_str(), attributes);
+    if (errno != ENOSPC) return -1;
+    if (!mTree->freeDroppedWatch()) break;
   }
-  return watchDescriptor;
+  errno = ENOSPC;
+  return -1;
 }
 
 void InotifyTree::InotifyNode::handleWatchFailure(int error, const std::string &fullPath) {

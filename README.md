@@ -457,23 +457,43 @@ created or renamed entry is looked up once (on macOS each modified or deleted on
 new symlink that way); with no symlinks known, nothing else is looked up.
 
 ## Linux: inotify limits
-On Linux, nsfw watches each directory of the tree with an inotify watch. The kernel limits the number of watches
+On Linux, watchers in the same process, including Node worker threads, share an inotify instance. Each directory
+inode takes one kernel watch while any subscription covers it, even when watchers have different roots or reach
+the directory through different paths. Each watcher applies its own exclusions and reports its own paths.
+
+The kernel limits the number of watches
 per user (`fs.inotify.max_user_watches`, shared by every process of the user), and once the limit is reached the
 watcher stops and `errorCallback` gets `Inotify limit reached`. nsfw doesn't fall back to polling the directories that
 don't fit: polling would have to keep a snapshot of every entry in memory and read the whole tree again and again,
 which costs far more memory, CPU and disk access than the watches it replaces. Instead:
 
 - Exclude what you don't need to watch, such as `node_modules/`, build output or `.git`, with `excludedPatterns` or
-  `respectGitignore`. Excluded directories don't take a watch.
+  `respectGitignore`. Descendants excluded by all watchers use no watches. An excluded subscription root keeps
+  its watch so the watcher can detect when the root moves or disappears.
 - Raise the limit. Check it with `sysctl fs.inotify.max_user_watches`, raise it until the next reboot with
   `sudo sysctl fs.inotify.max_user_watches=524288`, and keep it with a file in `/etc/sysctl.d/`, for example
   `echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/90-inotify.conf`. Each watch takes about 1 KB of
   kernel memory on 64-bit systems.
 
 After raising the limit or excluding more, call `start()` again.
-The number of inotify instances per user (`fs.inotify.max_user_instances`, 128 by default on many distributions)
-limits how many watchers can run at once, and the event queue (`fs.inotify.max_queued_events`) how many events can
-wait to be read; see `errorCallback` above.
+
+The shared instance takes one slot against `fs.inotify.max_user_instances` and closes when its last watcher stops.
+If the kernel queue overflows (`fs.inotify.max_queued_events`), every active subscription with a registration in
+that instance receives a loss notification. A directory watcher stops and reports `events-lost` to `errorCallback`
+(or `root-changed` if its root has disappeared). A single-file watcher follows its existing recovery procedure
+and rechecks the file. A subscription whose own queue fills handles the loss independently.
+While a watcher is starting, an overflow after the last queue drain before registration can also reach its
+error callback, even if the kernel dropped every event for its directory. A watcher that starts after the
+overflow was drained can receive events normally. If the system denies the queue-size query and sustained
+traffic prevents a watcher from determining which events preceded a change to its watches, that watcher reports loss.
+NSFW uses the operating system's event limit for each subscription queue. If
+`/proc/sys/fs/inotify/max_queued_events` is unavailable, the local limit is 16,384 events. A stalled watcher
+that exceeds this limit reports `events-lost` while other subscriptions continue draining.
+
+To isolate a watcher, set `NSFW_LINUX_SHARED_INOTIFY=0` before creating it. Each watcher created with this setting
+gets its own inotify instance and kernel queue. This can help diagnose queue pressure or a slow filesystem where
+registering one directory holds up event dispatch for other watchers. Unset the variable to share subsequent
+watchers again. Loading separate copies of the native addon also gives each copy its own instance.
 
 ## Installation
 ```sh
@@ -505,6 +525,8 @@ the install script to be allowed to run. To compile it on a supported platform a
 The FreeBSD x64 binary uses the base system's inotify. CI builds it on FreeBSD 14.5 and checks the same npm
 tarball on FreeBSD 14.5 and 15.1 without a compiler on `PATH` or the external `libinotify` package. On FreeBSD
 14.4 and earlier, install `libinotify` with `pkg install libinotify` and build from source using the command above.
+The native FreeBSD backend shares registrations as on Linux. Builds using `libinotify` keep an instance per
+watcher because that library can retain older events after it acknowledges a new registration.
 
 ### Custom binary location
 nsfw loads its addon the first time `nsfw()` is called, not when it is imported, from `build/Release` or `prebuilds/`

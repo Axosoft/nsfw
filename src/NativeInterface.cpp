@@ -12,7 +12,8 @@ const bool FOLLOWS_DIRECTORY_LINKS = false;
 }
 
 NativeInterface::NativeInterface(const std::string &path, const std::vector<std::string> &excludedPaths,
-  const FilterOptions &filterOptions, bool recursive, bool followFileSymlinks, std::shared_ptr<EventQueue> queue):
+  const FilterOptions &filterOptions, bool recursive, bool followFileSymlinks, std::shared_ptr<EventQueue> queue,
+  [[maybe_unused]] bool sharedInotify):
   mQueue(queue),
   mFilter(std::make_shared<PathFilter>(path, filterOptions)),
   // None for a watched file, the only watcher that isn't recursive: its patterns ignore every entry but the file's, so
@@ -29,7 +30,7 @@ NativeInterface::NativeInterface(const std::string &path, const std::vector<std:
   // The Linux watcher also skips the directories it ignores, instead of watching them for nothing. It has no use for
   // recursive itself: the single file watcher excludes the subdirectories by patterns, so they cost no inotify watch.
   // It lists every directory it watches, so it tells the index, if there is one, the symlinks it finds there.
-  mNativeInterface.reset(new NativeImplementation(queue, path, excludedPaths, mFilter, mSymlinks));
+  mNativeInterface.reset(new NativeImplementation(queue, path, excludedPaths, mFilter, mSymlinks, sharedInotify));
 #elif defined(_WIN32) || defined(__APPLE_CC__)
   mQueue->setFilter(mFilter);
   // These watchers skip the directories the filter ignores when they report what a directory that appeared holds.

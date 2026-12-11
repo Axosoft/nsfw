@@ -167,14 +167,27 @@ jobs:
           sync: scp
           prepare: pkg install -y node22 npm-node22 gmake python3 gcc14
           run: |
+            set -e
             freebsd-version
+            # GCC searches the port's sys/inotify.h before libc's. Build the distributed addon against base FreeBSD.
+            if pkg info -e libinotify; then
+              pkg delete -y libinotify
+            fi
             npm install --global "$(node -p 'require("./package.json").packageManager')"
             pnpm install --frozen-lockfile --ignore-scripts
             # FreeBSD 15.1 ships an older libc++ than 14.5. Link libstdc++ into the addon to avoid that ABI dependency.
             CC=gcc14 CXX=g++14 LDFLAGS="-static-libstdc++ -Wl,--exclude-libs,libstdc++.a" \
               pnpm exec prebuildify --napi --target "$(node -p 'process.versions.node')"
-            strip --strip-all prebuilds/freebsd-x64/nsfw.node
-            file prebuilds/freebsd-x64/nsfw.node
+            addon=prebuilds/freebsd-x64/nsfw.node
+            strip --strip-all "$addon"
+            file "$addon"
+            # Check the shipped ELF's imports and runtime dependencies before uploading it.
+            if readelf -d "$addon" | grep 'NEEDED.*libinotify'; then
+              exit 1
+            fi
+            for symbol in inotify_init1 inotify_add_watch inotify_rm_watch; do
+              readelf -Ws "$addon" | grep -F " $symbol@FBSD_"
+            done
             rm -r build node_modules
 
       - uses: actions/upload-artifact@v7

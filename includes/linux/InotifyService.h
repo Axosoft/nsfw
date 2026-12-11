@@ -1,8 +1,8 @@
 #ifndef INOTIFY_EVENT_HANDLER_H
 #define INOTIFY_EVENT_HANDLER_H
 
-#include "FileDescriptor.h"
 #include "InotifyEventLoop.h"
+#include "InotifyHub.h"
 #include "InotifyTree.h"
 #include "../PathFilter.h"
 #include "../Queue.h"
@@ -20,7 +20,7 @@ public:
   // filter: what the tree doesn't watch, besides the excluded paths. symlinks: told about the symlinks the tree finds,
   // and where it reports their directories; null to follow none.
   InotifyService(std::shared_ptr<EventQueue> queue, std::string path, const std::vector<std::string> &excludedPaths,
-    std::shared_ptr<PathFilter> filter, std::shared_ptr<SymlinkIndex> symlinks);
+    std::shared_ptr<PathFilter> filter, std::shared_ptr<SymlinkIndex> symlinks, bool sharedInotify = true);
 
   WatchError getError();
   bool hasErrored();
@@ -97,9 +97,9 @@ private:
   static constexpr std::chrono::milliseconds FAILED_READ_RETRY = std::chrono::milliseconds(1000);
 
   // Last, and in this order: members go in reverse, also when the constructor throws. The loop first, whose thread
-  // uses all of the above and reads the descriptor, then the tree, which holds its number, then the descriptor, whose
-  // close drops the watches.
-  FileDescriptor mInotifyInstance;
+  // uses all of the above and reads the subscription, then the tree, which watches through it, then the subscription,
+  // which releases the watches.
+  std::unique_ptr<InotifySubscription> mSubscription;
   std::unique_ptr<InotifyTree> mTree;
   std::unique_ptr<InotifyEventLoop> mEventLoop;
 

@@ -5,23 +5,24 @@
 
 // Lets js/spec/index-slow-spec.js stop the event loop before start() checks that the watcher runs: when the watched
 // directory holds this file, the loop's first read() fails.
-static bool failFirstRead(const std::string &path, int inotifyInstance) {
+static bool failFirstRead(const std::string &path, InotifySubscription &subscription) {
   struct stat file;
   if (stat((path + "/nsfw-test-fail-first-read").c_str(), &file) != 0) {
     return false;
   }
-  return InotifyEventLoop::failReads(inotifyInstance);
+  subscription.failReads();
+  return true;
 }
 
-// Lets js/spec/index-slow-spec.js check that a root that fails to watch leaves the inotify descriptor's number alone
-// once it is closed: when the directory holding the root has this file, it is opened right after, as another thread
-// could have, and left open for the spec to find and close. Only when it gets that number, the lowest free one unless
-// another thread took it or freed a lower one meanwhile: the spec then fails rather than this closing what that thread
-// opened.
-static void takeClosedDescriptor(const std::string &path, int closedInstance) {
+// Lets js/spec/index-slow-spec.js check that a root that fails to watch leaves the number of the subscription's
+// descriptor alone once it is closed: when the directory holding the root has this file, it is opened right after, as
+// another thread could have, and left open for the spec to find and close. Only when it gets that number, the lowest
+// free one (the subscription opens its descriptor before its hub opens any) unless another thread took it or freed a
+// lower one meanwhile: the spec then fails rather than this closing what that thread opened.
+static void takeClosedDescriptor(const std::string &path, int closedDescriptor) {
   const std::string marker = path.substr(0, path.find_last_of('/')) + "/nsfw-test-take-closed-inotify";
   int taken = open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (taken != -1 && taken != closedInstance) {
+  if (taken != -1 && taken != closedDescriptor) {
     close(taken);
   }
 }
@@ -38,19 +39,17 @@ static void throwBeforeEventLoop(const std::string &path) {
 
 InotifyService::InotifyService(std::shared_ptr<EventQueue> queue, std::string path,
   const std::vector<std::string> &excludedPaths, std::shared_ptr<PathFilter> filter,
-  std::shared_ptr<SymlinkIndex> symlinks):
+  std::shared_ptr<SymlinkIndex> symlinks, bool sharedInotify):
   mQueue(queue),
   mFilter(filter),
   mSymlinks(std::move(symlinks)),
-  // Non-blocking: the event loop reads it with event handling locked, and so can another thread, see
-  // InotifyEventLoop::drain(), so what poll() told may be gone by the read.
-  mInotifyInstance(inotify_init1(IN_CLOEXEC | IN_NONBLOCK)) {
-  if (!mInotifyInstance.isOpen()) {
+  mSubscription(InotifySubscription::create(sharedInotify)) {
+  if (!mSubscription) {
     return;
   }
 
   const uint64_t beforeScan = mFilter->generation();
-  mTree.reset(new InotifyTree(mInotifyInstance.get(), path, excludedPaths, mFilter,
+  mTree.reset(new InotifyTree(*mSubscription, path, excludedPaths, mFilter,
     [queue]() { queue->wake(EventQueue::WAKE_ERROR); },
     !mSymlinks ? LinkFound() : [symlinks = mSymlinks](const std::string &directory, const std::string &name) {
       symlinks->linkFound(directory, name);
@@ -64,17 +63,17 @@ InotifyService::InotifyService(std::shared_ptr<EventQueue> queue, std::string pa
     mPendingAll = false;
   }
   if (!mTree->isRootAlive()) {
-    // Released at once rather than with the service: closing the descriptor drops the watches the scan added.
+    // Released at once rather than with the service: the subscription holds the watches the scan added.
     mTree.reset();
-    [[maybe_unused]] const int closedInstance = mInotifyInstance.get();
-    mInotifyInstance.reset();
+    [[maybe_unused]] const int closedDescriptor = mSubscription->readyDescriptor();
+    mSubscription.reset();
     #ifdef NSFW_TEST_SLOW_1
-      takeClosedDescriptor(path, closedInstance);
+      takeClosedDescriptor(path, closedDescriptor);
     #endif
   } else {
     #ifdef NSFW_TEST_SLOW_1
       throwBeforeEventLoop(path);
-      bool failingFirstRead = failFirstRead(path, mInotifyInstance.get());
+      bool failingFirstRead = failFirstRead(path, *mSubscription);
     #endif
     // Before the loop tells any event. The queue asks it while telling one, which is always with the event handling
     // locked (by the loop, or updateExcludedPaths() and updateExcludedPatterns()), the only time the tree changes.
@@ -84,7 +83,7 @@ InotifyService::InotifyService(std::shared_ptr<EventQueue> queue, std::string pa
       });
     }
     mEventLoop.reset(new InotifyEventLoop(
-      mInotifyInstance.get(),
+      *mSubscription,
       this
     ));
     #ifdef NSFW_TEST_SLOW_1

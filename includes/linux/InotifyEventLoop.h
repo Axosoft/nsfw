@@ -1,6 +1,7 @@
 #ifndef INOTIFY_EVENT_LOOP_H
 #define INOTIFY_EVENT_LOOP_H
 
+#include "InotifyHub.h"
 #include "InotifyService.h"
 #include "InotifyTree.h"
 #include "../SingleshotSemaphore.h"
@@ -23,7 +24,7 @@ class Lock;
 class InotifyEventLoop {
 public:
   InotifyEventLoop(
-    int inotifyInstance,
+    InotifySubscription &subscription,
     InotifyService *inotifyService
   );
 
@@ -39,24 +40,20 @@ public:
   void wakeForEntryRetry();
   // Has the loop run its maintenance, see InotifyService::settleFilterChange(), without waiting for an event.
   void wake();
-  // Handles every event the descriptor holds now, with event handling locked, so they are judged by the filter as it
+  // Handles every event the subscription holds now, with event handling locked, so they are judged by the filter as it
   // is, and the move pending at the end, which the loop would only pair or give up on later. See
   // InotifyService::updateExcludedPatterns(). False when the run ended, before or meanwhile.
   bool drain();
   bool hasPendingRename() const { return mRename.isStarted; }
 
-#ifdef NSFW_TEST_SLOW_1
-  static bool failReads(int inotifyInstance);
-#endif
-
   ~InotifyEventLoop();
 
 private:
   static const int BUFFER_SIZE = InotifyTree::READ_SIZE;
+  // How much of a readable private socket to drain when its byte count is unavailable.
+  static constexpr size_t UNKNOWN_QUEUE_DRAIN_SIZE = 128 * BUFFER_SIZE;
   // How long a move out of a watched directory whose other half didn't come in the same read waits for it, see work().
   static const int RENAME_PAIRING_TIMEOUT_MS = 10;
-  // How many reads a drain takes at most when the size of the queue can't be told, see drain().
-  static const int UNKNOWN_QUEUE_DRAIN_READS = 128;
   struct InotifyRenameEvent {
     uint32_t cookie;
     uint64_t position;
@@ -64,7 +61,7 @@ private:
     bool isStarted;
     std::string name;
     int wd;
-    // When it is given up on, see InotifyEventLoop::giveUpOnExpiredRename(): a budget from its IN_MOVED_FROM, however
+    // When it is given up on, see InotifyEventLoop::settleExpiredRename(): a budget from its IN_MOVED_FROM, however
     // many reads come before its other half.
     std::chrono::steady_clock::time_point giveUpAt;
   };
@@ -73,10 +70,10 @@ private:
   bool handleBuffer(char *buffer, ssize_t bytesRead, int &eventsRead, WatchError &error);
   void abandonRename();
   int renameWait();
-  void giveUpOnExpiredRename();
+  bool settleExpiredRename(char *buffer);
   ssize_t readEvents(char *buffer, std::unique_lock<std::mutex> *loopLock = nullptr);
   void finishBatch(int eventsRead);
-  int waitForEvents(int timeout);
+  bool waitForEvents(int timeout);
   void endRun(const WatchError &error);
 
 #ifdef NSFW_TEST_SLOW_1
@@ -85,7 +82,7 @@ private:
   void waitForTestFile(const std::string &directory, const std::string &release);
 #endif
 
-  int mInotifyInstance;
+  InotifySubscription &mSubscription;
   InotifyService *mInotifyService;
 
   pthread_t mEventLoop;

@@ -1,13 +1,12 @@
 #include "../../includes/linux/InotifyEventLoop.h"
 
-#include <climits>
 #include <poll.h>
 
 InotifyEventLoop::InotifyEventLoop(
-  int inotifyInstance,
+  InotifySubscription &subscription,
   InotifyService *inotifyService
 ) :
-  mInotifyInstance(inotifyInstance),
+  mSubscription(subscription),
   mInotifyService(inotifyService)
 {
   if (pipe2(mWakePipe, O_CLOEXEC | O_NONBLOCK) == -1) return;
@@ -43,13 +42,6 @@ std::unique_lock<std::mutex> InotifyEventLoop::lockEventHandling() {
   return std::unique_lock<std::mutex>(mMutex);
 }
 
-static std::string readErrorMessage(ssize_t bytesRead, int errorNumber) {
-  if (bytesRead == 0) {
-    return "Inotify read failed: unexpected end of file";
-  }
-  return "Inotify read failed: " + std::generic_category().message(errorNumber);
-}
-
 void InotifyEventLoop::wakeForEntryRetry() {
   if (!mInotifyService->mTree->needsEntryRetry()) return;
   wake();
@@ -83,15 +75,12 @@ void InotifyEventLoop::abandonRename() {
 // Reads the next events into buffer, with event handling locked, so they are handled in the order they were queued
 // whichever thread reads them, see drain(). Their size, 0 if none are queued, -1 when the run ends, with error set.
 ssize_t InotifyEventLoop::readBuffer(char *buffer, WatchError &error) {
-  ssize_t bytesRead;
-  do {
-    bytesRead = read(mInotifyInstance, buffer, BUFFER_SIZE);
-  } while (bytesRead == -1 && errno == EINTR);
-  if (bytesRead == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+  const ssize_t bytesRead = mSubscription.read(buffer, BUFFER_SIZE);
+  if (bytesRead == -1 && errno == EAGAIN) {
     return 0;
   }
   if (bytesRead <= 0) {
-    error = {readErrorMessage(bytesRead, errno)};
+    error = {InotifySubscription::readError(bytesRead == 0 ? 0 : errno)};
     return -1;
   }
   return bytesRead;
@@ -185,7 +174,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     // events that follow, so the tree may be missing directories and the watcher can't be trusted anymore. Check it
     // first, so it never completes a pending rename or reaches a handler.
     if (event->mask & (uint32_t)IN_Q_OVERFLOW) {
-      error = {"Inotify event queue overflowed, events were lost", WatchErrorReason::EVENTS_LOST};
+      error = INOTIFY_QUEUE_OVERFLOW;
       break;
     }
     // So did the queue JavaScript takes events from: the delivery thread reports it, and the run ends without the
@@ -297,14 +286,9 @@ void InotifyEventLoop::finishBatch(int eventsRead) {
   mInotifyService->forgetIncompleteScans();
 }
 
-// poll()'s result: 0 once the timeout passes with nothing queued.
-int InotifyEventLoop::waitForEvents(int timeout) {
-  pollfd pending = { mInotifyInstance, POLLIN, 0 };
-  int ready;
-  do {
-    ready = poll(&pending, 1, timeout);
-  } while (ready == -1 && errno == EINTR);
-  return ready;
+// False once the timeout passes with nothing queued.
+bool InotifyEventLoop::waitForEvents(int timeout) {
+  return mSubscription.waitReadable(timeout);
 }
 
 // Ends the run, with error, if any, whichever thread finds it: the loop stops at its next turn.
@@ -346,12 +330,34 @@ int InotifyEventLoop::renameWait() {
   return left.count() <= 0 ? 0 : (int)std::chrono::ceil<std::chrono::milliseconds>(left).count();
 }
 
-// A move whose other half didn't come in time, see abandonRename(). Whichever thread finds it so, see work().
-void InotifyEventLoop::giveUpOnExpiredRename() {
-  if (mRename.isStarted && std::chrono::steady_clock::now() >= mRename.giveUpAt) {
+// A peer's events can fill the last kernel read before the deadline. Handle the prefix already queued for this
+// subscription before settling the move (and before a drain lets a filter update take effect).
+bool InotifyEventLoop::settleExpiredRename(char *buffer) {
+  if (!mRename.isStarted || renameWait() > 0) return true;
+  const uint64_t original = mRename.position;
+  size_t pending;
+  WatchError error;
+  if (!mSubscription.queuedBytes(pending, error)) {
+    endRun(error);
+    return false;
+  }
+  if (pending == InotifySubscription::UNKNOWN_QUEUE_SIZE) {
+    // The private socket is readable. As in the poll loop, let its next batch pair the move.
+    const ssize_t size = readEvents(buffer);
+    if (size != 0) return size > 0;
+    pending = 0;
+  }
+  for (size_t taken = 0; taken < pending && mRename.isStarted && mRename.position == original;) {
+    const ssize_t size = readEvents(buffer);
+    if (size < 0) return false;
+    if (size == 0) break;
+    taken += size;
+  }
+  if (mRename.isStarted && mRename.position == original) {
     abandonRename();
     finishBatch(0);
   }
+  return true;
 }
 
 bool InotifyEventLoop::drain() {
@@ -365,11 +371,15 @@ bool InotifyEventLoop::drain() {
     return false;
   }
   char buffer[BUFFER_SIZE];
-  // Only what is queued now: changes can keep coming for as long as this reads. A bounded part of it where the size
-  // can't be told.
-  const int queued = mInotifyService->mTree->getQueuedBytes();
-  const int64_t bound = queued == INT_MAX ? (int64_t)BUFFER_SIZE * UNKNOWN_QUEUE_DRAIN_READS : queued;
-  for (int64_t taken = 0; taken < bound;) {
+  // Only what is queued now, or a bounded part of a private socket whose size is unknown.
+  size_t bound;
+  WatchError snapshotError;
+  if (!mSubscription.queuedBytes(bound, snapshotError)) {
+    endRun(snapshotError);
+    return false;
+  }
+  if (bound == InotifySubscription::UNKNOWN_QUEUE_SIZE) bound = UNKNOWN_QUEUE_DRAIN_SIZE;
+  for (size_t taken = 0; taken < bound;) {
     ssize_t bytesRead = readEvents(buffer);
     if (bytesRead < 0) return false;
     if (bytesRead == 0) break;
@@ -378,11 +388,11 @@ bool InotifyEventLoop::drain() {
   // The other half of a move pending at the end, which the kernel queues along with it, or else what is left of its
   // wait, see work().
   if (mRename.isStarted) {
-    if (waitForEvents(renameWait()) > 0) {
+    const uint64_t original = mRename.position;
+    while (mRename.isStarted && mRename.position == original && renameWait() > 0 && waitForEvents(renameWait())) {
       if (readEvents(buffer) < 0) return false;
-    } else {
-      giveUpOnExpiredRename();
     }
+    if (mRename.isStarted && mRename.position == original && !settleExpiredRename(buffer)) return false;
     // One still waiting, which that read may have started, is the loop's.
     if (mRename.isStarted) wake();
   }
@@ -437,11 +447,15 @@ void InotifyEventLoop::work() {
     auto rootCheckAt = std::chrono::time_point_cast<std::chrono::seconds>(beforePoll) + std::chrono::seconds(1);
     int untilRootCheck = (int)std::chrono::ceil<std::chrono::milliseconds>(rootCheckAt - beforePoll).count();
     timeout = timeout < 0 ? untilRootCheck : std::min(timeout, untilRootCheck);
-    pollfd inputs[] = { { mInotifyInstance, POLLIN, 0 }, { mWakePipe[0], POLLIN, 0 } };
-    int ready = poll(inputs, 2, timeout);
+    pollfd inputs[] = {
+      { mSubscription.readyDescriptor(), POLLIN, 0 },
+      { mWakePipe[0], POLLIN, 0 },
+      { mSubscription.instanceDescriptor(), POLLIN, 0 }
+    };
+    int ready = poll(inputs, 3, timeout);
     if (ready == -1 && errno == EINTR) continue;
     if (ready == -1) {
-      error = {readErrorMessage(-1, errno)};
+      error = {InotifySubscription::readError(errno)};
       // So a drain doesn't read past the end of the run, see drain().
       auto lock = lockEventHandling();
       mEnded = true;
@@ -452,11 +466,11 @@ void InotifyEventLoop::work() {
       ssize_t consumed = read(mWakePipe[0], signals, sizeof(signals));
       (void)consumed;
     }
-    if (!inputs[0].revents) {
+    if (!inputs[0].revents && !inputs[2].revents) {
       if (renamePending) {
         auto lock = lockEventHandling();
         if (mEnded) break;
-        giveUpOnExpiredRename();
+        if (!settleExpiredRename(buffer)) break;
       }
       if (std::chrono::steady_clock::now() >= rootCheckAt && inotifyService->mTree->hasErrored()) break;
       continue;
@@ -467,7 +481,8 @@ void InotifyEventLoop::work() {
 
     std::unique_lock<std::mutex> syncWithDestructor(mMutex);
     if (mEnded) break;
-    // None when a drain took what poll() saw, see drain().
+    // None when a drain took what poll() saw, see drain(), or when the instance only had events of watches that are
+    // gone.
     if (readEvents(buffer, &syncWithDestructor) < 0) break;
   }
 
@@ -501,7 +516,16 @@ void InotifyEventLoop::runTestHook(const inotify_event *event) {
       waitForTestFile(directory, "nsfw-test-release-event-loop");
     }
   } else if (name == "nsfw-test-fail-read") {
-    failReads(mInotifyInstance);
+    mSubscription.failReads();
+  } else if (name == "nsfw-test-hold-inotify-hub") {
+    std::string directory;
+    if (mInotifyService->mTree->getPath(directory, event->wd)) mSubscription.holdHub(directory);
+  } else if (name == "nsfw-test-fail-queue-allocation") {
+    mSubscription.failNextQueueAllocation();
+  } else if (name == "nsfw-test-fail-hub-read") {
+    mSubscription.failHubRead(EIO);
+  } else if (name == "nsfw-test-fail-hub-allocation") {
+    mSubscription.failHubRead(ENOMEM);
   }
 }
 
@@ -543,17 +567,6 @@ void InotifyEventLoop::waitForTestFile(const std::string &directory, const std::
   for (int i = 0; i < 600 && stat(releasePath.c_str(), &file) != 0 && stat(directory.c_str(), &file) == 0; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
-}
-
-// Puts a write-only descriptor in place of the inotify one, so the next read() fails with EBADF.
-bool InotifyEventLoop::failReads(int inotifyInstance) {
-  int writeOnly = open("/dev/null", O_WRONLY);
-  if (writeOnly == -1) {
-    return false;
-  }
-  dup2(writeOnly, inotifyInstance);
-  close(writeOnly);
-  return true;
 }
 #endif
 

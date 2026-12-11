@@ -23,7 +23,7 @@ public:
   // recursive: false only reports the entries of path itself, and follows no symlink.
   NativeInterface(const std::string &path, const std::vector<std::string> &excludedPaths,
     const FilterOptions &filterOptions, bool recursive, bool followFileSymlinks,
-    std::shared_ptr<EventQueue> queue);
+    std::shared_ptr<EventQueue> queue, bool sharedInotify = true);
   ~NativeInterface();
 
   WatchError getError();

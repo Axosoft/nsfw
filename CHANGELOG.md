@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- On Linux, a write through a descriptor opened under a name that was then removed, or replaced by a file renamed over
+  it, is no longer reported as `MODIFIED` under that name, which no longer exists or now names another file. A
+  process that keeps writing to files it removed, such as a log removed while its writer still has it open, no longer
+  floods watchers of the directory with events for the removed name. On NFS, unlinking an open file can rename it to
+  a hidden `.nfs…` name, and writes can still be reported under that name.
+  A write through the removed name of a file that keeps another hard link is not reported either; it was only ever
+  reported under the removed name. Writes through the names a file still has, including other hard links and the name
+  it was moved to, are reported as before. `ftruncate()` and `fchmod()` through the old descriptor can still generate
+  events. A single-file watcher that has reported `DELETED` and still considers the name absent reports the next such
+  change as `CREATED`.
+
 ## 3.5.2
 
 ### Fixed

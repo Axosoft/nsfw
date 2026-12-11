@@ -3,7 +3,11 @@
 #include <sys/stat.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <climits>
+#include <cstddef>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,29 +20,124 @@ static bool isLastingError(int error) {
 }
 
 namespace {
-// What scandir() lists, released on any way out of the scope that holds it, an exception included.
+// What scandir() lists, or readDirectory() reads from a descriptor, released on any way out of the scope that holds
+// it, an exception included.
 struct DirectoryListing {
   dirent **entries = NULL;
   int countOrError = 0;
+  // From a descriptor: each entry's d_type followed by its name and a NUL, and the names in their sorted order.
+  std::vector<char> read;
+  std::vector<const char *> names;
 
   DirectoryListing() = default;
   DirectoryListing(const DirectoryListing &) = delete;
   DirectoryListing &operator=(const DirectoryListing &) = delete;
   ~DirectoryListing() {
+    if (entries == NULL) return;
     for (int i = 0; i < countOrError; ++i) {
       free(entries[i]);
     }
     free(entries);
   }
+
+  const char *name(int i) const { return entries != NULL ? entries[i]->d_name : names[i]; }
+  unsigned char type(int i) const {
+    return entries != NULL ? entries[i]->d_type : static_cast<unsigned char>(names[i][-1]);
+  }
 };
 
+bool isChildName(const char *name) {
+  return std::strcmp(name, ".") != 0 && std::strcmp(name, "..") != 0;
+}
+
+bool mayBeDirectoryType(unsigned char type) {
+  return type == DT_DIR || type == DT_LNK || type == DT_UNKNOWN;
+}
+
 int isChildEntry(const dirent *entry) {
-  return std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0;
+  return isChildName(entry->d_name);
 }
 
 int mayBeDirectory(const dirent *entry) {
-  return (entry->d_type == DT_DIR || entry->d_type == DT_LNK || entry->d_type == DT_UNKNOWN) && isChildEntry(entry);
+  return mayBeDirectoryType(entry->d_type) && isChildName(entry->d_name);
 }
+
+#ifdef __linux__
+// A record getdents64 reads, as the kernel lays it out: the name, NUL terminated, starts at d_name.
+struct LinuxDirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[1];
+};
+
+// alphasort()'s order, which is strcoll()'s in the process's locale.
+int compareNames(const void *a, const void *b) {
+  return std::strcoll(*static_cast<const char *const *>(a), *static_cast<const char *const *>(b));
+}
+
+// Calls take(name, type) for each record in what getdents64 read that scandir() would list with that filter.
+template <typename Take> void forEachListed(const char *buffer, long length, bool listsFiles, const Take &take) {
+  for (long offset = 0; offset < length;) {
+    const LinuxDirent64 *record = reinterpret_cast<const LinuxDirent64 *>(buffer + offset);
+    const char *name = buffer + offset + offsetof(LinuxDirent64, d_name);
+    offset += record->d_reclen;
+#ifdef __GLIBC__
+    // glibc's readdir() skips these, musl's doesn't.
+    if (record->d_ino == 0) continue;
+#endif
+    if (isChildName(name) && (listsFiles || mayBeDirectoryType(record->d_type))) {
+      take(name, record->d_type);
+    }
+  }
+}
+
+// What scandir(path, listsFiles ? isChildEntry : mayBeDirectory, alphasort) lists, read from the directory open at
+// descriptor: the entries readdir() returns, in its order, sorted by the same qsort() on pointers, which places the
+// ones strcoll() finds equal as scandir() does. Without opendir()'s allocations, and with one buffer for a whole
+// creation. The count, or -1 with errno set.
+int readDirectory(int descriptor, char *buffer, size_t size, bool listsFiles, DirectoryListing &listing) {
+  size_t count = 0;
+  for (;;) {
+    const long length = syscall(SYS_getdents64, descriptor, buffer, size);
+    if (length < 0 && errno != ENOENT) {
+      return -1;
+    }
+    // ENOENT: the directory was removed, which readdir() takes as its end too.
+    if (length <= 0) {
+      break;
+    }
+    // Kept while the scan creates the children: sized exactly for what the first batch keeps, which is the whole
+    // listing of nearly any directory, then at least doubled, so a listing of many batches is copied a linear number
+    // of times.
+    size_t bytes = 0;
+    forEachListed(buffer, length, listsFiles, [&bytes, &count](const char *name, unsigned char) {
+      bytes += std::strlen(name) + 2;
+      ++count;
+    });
+    const size_t needed = listing.read.size() + bytes;
+    if (needed > listing.read.capacity()) {
+      listing.read.reserve(listing.read.empty() ? needed : std::max(needed, 2 * listing.read.capacity()));
+    }
+    forEachListed(buffer, length, listsFiles, [&listing](const char *name, unsigned char type) {
+      listing.read.push_back(static_cast<char>(type));
+      listing.read.insert(listing.read.end(), name, name + std::strlen(name) + 1);
+    });
+  }
+  // Once read whole, which no longer moves the names.
+  listing.names.reserve(count);
+  for (size_t at = 0; at < listing.read.size();) {
+    const char *name = listing.read.data() + at + 1;
+    listing.names.push_back(name);
+    at += 2 + std::strlen(name);
+  }
+  if (listing.names.size() > 1) {
+    std::qsort(listing.names.data(), listing.names.size(), sizeof(const char *), compareNames);
+  }
+  return static_cast<int>(listing.names.size());
+}
+#endif
 }
 
 static const WatchError ROOT_CHANGED_ERROR = {
@@ -2984,6 +3083,40 @@ static bool signalRegistration(const std::string &path) {
 }
 #endif
 
+// A node's directory, opened by its path once its watch is added: its identity is then checked, and it's listed, with
+// one lookup of the path instead of two. Opened after the watch, for a filesystem that lists only the entries a directory
+// held when it was opened (btrfs does). Closed once listed, or on any way out of InotifyNode::start().
+struct InotifyTree::DirectoryDescriptor {
+  int descriptor = -1;
+
+  DirectoryDescriptor() = default;
+  DirectoryDescriptor(const DirectoryDescriptor &) = delete;
+  DirectoryDescriptor &operator=(const DirectoryDescriptor &) = delete;
+  ~DirectoryDescriptor() { close(); }
+
+  // O_NOFOLLOW: a symlink found there is left to lstat(), as anything else that keeps it from being opened is.
+  bool open(const std::string &path, struct stat &file) {
+    descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor != -1 && fstat(descriptor, &file) != 0) {
+      close();
+    }
+    return descriptor != -1;
+  }
+  void close() {
+    if (descriptor != -1) {
+      ::close(descriptor);
+      descriptor = -1;
+    }
+  }
+};
+
+char *InotifyTree::listingBuffer() {
+  if (!mListingBuffer) {
+    mListingBuffer.reset(new char[LISTING_BUFFER_SIZE]);
+  }
+  return mListingBuffer.get();
+}
+
 /**
  * InotifyNode ---------------------------------------------------------------------------------------------------------
  */
@@ -3017,7 +3150,15 @@ bool InotifyTree::InotifyNode::start(const std::string &fullPath, EmitCreatedEve
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
   #endif
 
-  if (!inotifyInit(fullPath)) {
+#ifdef __linux__
+  // Not one held through a symlink, which O_NOFOLLOW doesn't open.
+  DirectoryDescriptor opened;
+  DirectoryDescriptor *listed = mThroughSymlink ? nullptr : &opened;
+#else
+  // Listed by its path: reading a directory from a descriptor takes getdents64.
+  DirectoryDescriptor *listed = nullptr;
+#endif
+  if (!inotifyInit(fullPath, listed)) {
     return false;
   }
 
@@ -3026,7 +3167,7 @@ bool InotifyTree::InotifyNode::start(const std::string &fullPath, EmitCreatedEve
     uint64_t adoption = ++mTree->mLastAdoption;
     mTree->mAdoptions[this] = adoption;
     mTree->mFound.push_back({ adoption, mTree->mCurrentUpdate, mWatchDescriptor, emitCreatedEvent });
-  } else if (!scan(fullPath, emitCreatedEvent)) {
+  } else if (!scan(fullPath, emitCreatedEvent, false, false, listed)) {
     return false;
   }
   mAlive = true;
@@ -3040,8 +3181,9 @@ bool InotifyTree::InotifyNode::start(const std::string &fullPath, EmitCreatedEve
 // moved here holds, which beats losing what was created in it. A rescan reports its own entries too with reportEntries,
 // for a directory found again whose first scan didn't run, see settleFound().
 // fullPath: this node's. Creating a child moves no node, so it holds for the whole scan.
+// opened: its directory, listed instead of its path when open, and closed before any child is created.
 bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent, bool rescan,
-  bool reportEntries) {
+  bool reportEntries, DirectoryDescriptor *opened) {
   if (mTree->isRootExcluded()) return true;
   // The directories found again wait for the whole scan, see settleFound(), and the physical exclusions are resolved
   // once for its symlinks, see loadPhysicalExclusions().
@@ -3052,8 +3194,19 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   // those entries out of its allocations and its locale-ordered sort.
   const bool listsFiles = (emitCreatedEvent && reportEntry) || mTree->mRejectedLinks.count(this) > 0;
   DirectoryListing listing;
-  listing.countOrError = scandir(fullPath.c_str(), &listing.entries, listsFiles ? isChildEntry : mayBeDirectory,
-    alphasort);
+#ifdef __linux__
+  if (opened != nullptr && opened->descriptor != -1) {
+    listing.countOrError = readDirectory(opened->descriptor, mTree->listingBuffer(), LISTING_BUFFER_SIZE, listsFiles,
+      listing);
+    const int error = errno;
+    opened->close();
+    errno = error;
+  } else
+#endif
+  {
+    listing.countOrError = scandir(fullPath.c_str(), &listing.entries, listsFiles ? isChildEntry : mayBeDirectory,
+      alphasort);
+  }
   if (listing.countOrError < 0) {
     if (mTree->recordFilterScanFailure(errno, fullPath)) mTree->mUnscannedRestorations.insert(this);
     return false;
@@ -3077,9 +3230,9 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   }
 
   for (int i = 0; i < listing.countOrError; ++i) {
-    std::string fileName = listing.entries[i]->d_name;
+    std::string fileName = listing.name(i);
 
-    unsigned char type = listing.entries[i]->d_type;
+    unsigned char type = listing.type(i);
     if (!mTree->mExcluded.empty() && mTree->isExcluded(createFullPath(fullPath, fileName))) {
       if (type == DT_DIR || type == DT_LNK || type == DT_UNKNOWN) {
         mTree->setRejected(this, fileName, Rejected::BY_PATH);
@@ -3447,12 +3600,16 @@ void InotifyTree::InotifyNode::handleWatchFailure(int error, const std::string &
   }
 }
 
-bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPath) {
+// opened: to open the directory at fullPath, which is then looked up only if it can't be.
+bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPath, DirectoryDescriptor *opened) {
   if (mWatchDescriptor == -1) return false;
   struct stat file;
-  if (lstat(fullPath.c_str(), &file) != 0) return false;
-  bool link = S_ISLNK(file.st_mode);
-  if ((link && stat(fullPath.c_str(), &file) != 0) || !S_ISDIR(file.st_mode)) return false;
+  bool link = false;
+  if (opened == nullptr || !opened->open(fullPath, file)) {
+    if (lstat(fullPath.c_str(), &file) != 0) return false;
+    link = S_ISLNK(file.st_mode);
+    if ((link && stat(fullPath.c_str(), &file) != 0) || !S_ISDIR(file.st_mode)) return false;
+  }
 
   auto owner = mTree->findNodeByWatchDescriptor(mWatchDescriptor);
   if (owner && owner->mDevice == file.st_dev && owner->mInodeNumber == file.st_ino) {
@@ -3464,7 +3621,7 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
   return !mRegistrationChanged;
 }
 
-bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
+bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath, DirectoryDescriptor *opened) {
   if (mTree->hasErroredSince()) {
     return false;
   }
@@ -3483,7 +3640,7 @@ bool InotifyTree::InotifyNode::inotifyInit(const std::string &fullPath) {
   // A directory dropped from the tree whose watch isn't removed yet gets that watch back, with the events it queued
   // meanwhile, maybe outside the watched path or in an excluded directory. The root's watch is never a dropped one.
   auto dropped = mTree->mDroppedWatches.find(mWatchDescriptor);
-  if (mWatchDescriptor != -1 && !registrationMatchesPath(fullPath)) {
+  if (mWatchDescriptor != -1 && !registrationMatchesPath(fullPath, opened)) {
     if (!mTree->findNodeByWatchDescriptor(mWatchDescriptor) && dropped == mTree->mDroppedWatches.end()) {
       mTree->mDroppedWatches[mWatchDescriptor] = { false };
     }

@@ -1973,6 +1973,79 @@ describe('Node Sentinel File Watcher', function() {
         }
       });
 
+      // Names long enough for a directory of a few thousand entries to take several reads of its listing.
+      const longName = (prefix, i) => `${prefix}-${String(i).padStart(4, '0')}-named-long-enough-to-fill-listings`;
+
+      it('watches every subdirectory of a directory too large to be listed at once', async function() {
+        const inPath = path.join(workDir, 'test4');
+        const wide = path.join(inPath, 'wide');
+        const subdirectories = Array.from({ length: 2000 }, (_, i) => longName('directory', i));
+        await mkdirp(wide);
+        for (const [i, subdirectory] of subdirectories.entries()) {
+          fs.mkdirSync(path.join(wide, subdirectory));
+          if (i % 4 === 0) {
+            fs.writeFileSync(path.join(wide, longName('file', i)), 'Listed');
+          }
+        }
+        const events = [];
+        const otherWatches = countInotifyWatches();
+        let watch = await nsfw(inPath, batch => events.push(...batch), { debounceMS: DEBOUNCE });
+
+        try {
+          await watch.start();
+          // test4, folder4, wide and its subdirectories.
+          await watchCountReaches(otherWatches + 3 + subdirectories.length);
+          const probed = [subdirectories[0], subdirectories[subdirectories.length / 2], subdirectories.at(-1)];
+          for (const subdirectory of probed) {
+            await fsp.writeFile(path.join(wide, subdirectory, 'probe.file'), 'Probe');
+          }
+          for (const subdirectory of probed) {
+            await waitForEvent(events, event => event.action === nsfw.actions.CREATED &&
+              event.directory === path.join(wide, subdirectory) && event.file === 'probe.file',
+            `creation of probe.file in ${subdirectory}`);
+          }
+        } finally {
+          await watch.stop();
+          watch = null;
+        }
+      });
+
+      it('reports once each entry of a directory too large to be listed at once moved in', async function() {
+        const inPath = path.join(workDir, 'test4');
+        const source = path.join(workDir, 'test5', 'wide');
+        const entries = Array.from({ length: 2000 }, (_, i) => longName('file', i));
+        const subdirectories = Array.from({ length: 20 }, (_, i) => longName('directory', i * 100));
+        await mkdirp(source);
+        for (const entry of entries) {
+          fs.writeFileSync(path.join(source, entry), 'Moved');
+        }
+        for (const subdirectory of subdirectories) {
+          fs.mkdirSync(path.join(source, subdirectory));
+        }
+        const events = [];
+        let watch = await nsfw(inPath, batch => events.push(...batch), { debounceMS: DEBOUNCE });
+
+        try {
+          await watch.start();
+          await fsp.rename(source, path.join(inPath, 'wide'));
+          await barrier(events, inPath);
+          const reported = events.filter(event => event.action !== nsfw.actions.MODIFIED &&
+            !(event.directory === inPath && event.file.startsWith('barrier-')))
+            .map(event => `${event.action} ${path.relative(inPath, path.join(event.directory, event.file))}`);
+          const expected = ['wide', ...[...entries, ...subdirectories].map(entry => path.join('wide', entry))]
+            .map(entry => `${nsfw.actions.CREATED} ${entry}`);
+          assert.deepStrictEqual(reported.sort(), expected.sort());
+
+          const probed = path.join(inPath, 'wide', subdirectories.at(-1));
+          await fsp.writeFile(path.join(probed, 'probe.file'), 'Probe');
+          await waitForEvent(events, event => event.action === nsfw.actions.CREATED && event.directory === probed &&
+            event.file === 'probe.file', 'creation of probe.file');
+        } finally {
+          await watch.stop();
+          watch = null;
+        }
+      });
+
     }
 
     for (const how of ['moved', 'copied']) {

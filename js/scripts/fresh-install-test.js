@@ -141,6 +141,13 @@ async function watch(expected, projectDir, watchDir) {
   }
 
   const watcher = await nsfw(watchDir, events => onEvent(events), { debounceMS: 100 });
+  // The packed FreeBSD addon uses libc inotify. procstat identifies native instances for this process.
+  const countNativeInstances = () => {
+    const report = cp.execFileSync('/usr/bin/procstat', ['--libxo=json', 'files', String(process.pid)]);
+    return JSON.parse(report).procstat.files[process.pid].files.filter(file => file.fd_type === 'inotify').length;
+  };
+  const nativeFreeBSD = process.platform === 'freebsd' && expected === 'prebuilt';
+  const initialInstances = nativeFreeBSD ? countNativeInstances() : 0;
   await watcher.start();
   try {
     const isCreation = event => event.action === nsfw.actions.CREATED && event.file === 'created.txt';
@@ -150,6 +157,9 @@ async function watch(expected, projectDir, watchDir) {
     }, { debounceMS: 100 });
     await peer.start();
     try {
+      if (nativeFreeBSD && countNativeInstances() !== initialInstances + 1) {
+        throw new Error('expected two FreeBSD watchers to share one native inotify instance');
+      }
       await Promise.all([
         expectEvent(isCreation, () => fs.writeFileSync(path.join(watchDir, 'created.txt'), 'nsfw'), 'creation'),
         withTimeout(seenByPeer.promise, 'the second watcher did not report the creation')
@@ -170,6 +180,9 @@ async function watch(expected, projectDir, watchDir) {
     );
   } finally {
     await watcher.stop();
+  }
+  if (nativeFreeBSD && countNativeInstances() !== initialInstances) {
+    throw new Error('native FreeBSD inotify instance remained open after the last watcher stopped');
   }
   console.log('fresh install works: the watcher reported creation, modification and rename');
 }

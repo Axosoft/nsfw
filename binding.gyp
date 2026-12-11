@@ -122,7 +122,8 @@
             }],
             ["OS=='freebsd'", {
                 "variables": {
-                    "has_system_inotify": "<!(node -p \"Number(require('fs').existsSync('/usr/include/sys/inotify.h'))\")"
+                    # Check the target compiler's headers and libc, including its sysroot when cross-compiling.
+                    "has_system_inotify": "<!(printf '%s\\n' '#include <sys/inotify.h>' 'int main(void) { return inotify_init1(0); }' | ${CC_target:-${CC:-cc}} $CPPFLAGS $CFLAGS -x c - -o /dev/null $LDFLAGS >/dev/null 2>&1 && echo 1 || echo 0)"
                 },
                 "conditions": [
                     ["has_system_inotify==0", {

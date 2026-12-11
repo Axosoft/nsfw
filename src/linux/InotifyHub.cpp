@@ -44,19 +44,24 @@ private:
 };
 
 int readMaxQueuedEvents() {
-  // The default, where /proc can't tell.
-  int maxQueuedEvents = 16384;
+  // Keep a stalled member bounded even in a container that hides the kernel's setting.
+  constexpr int fallback = 16384;
+  int maxQueuedEvents = fallback;
 #ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
   size_t size = sizeof(maxQueuedEvents);
-  if (sysctlbyname("vfs.inotify.max_queued_events", &maxQueuedEvents, &size, nullptr, 0) == 0 && maxQueuedEvents > 0) {
+  if (sysctlbyname("vfs.inotify.max_queued_events", &maxQueuedEvents, &size, nullptr, 0) == 0 && maxQueuedEvents >= 0) {
     return maxQueuedEvents;
   }
-  return 16384;
+  return fallback;
 #else
-  FILE *file = fopen("/proc/sys/fs/inotify/max_queued_events", "r");
+  const char *limitFile = "/proc/sys/fs/inotify/max_queued_events";
+#ifdef NSFW_TEST_SLOW_1
+  if (access("nsfw-test-hide-inotify-limit", F_OK) == 0) limitFile = "";
+#endif
+  FILE *file = fopen(limitFile, "r");
   if (file != NULL) {
     int value;
-    if (fscanf(file, "%d", &value) == 1 && value > 0) {
+    if (fscanf(file, "%d", &value) == 1 && value >= 0) {
       maxQueuedEvents = value;
     }
     fclose(file);
@@ -192,7 +197,7 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary) {
   }
 #ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
   // These FreeBSD tunables apply to live kernel instances too.
-  mQueueLimit = maxQueuedEvents();
+  mQueueLimit = queueLimit();
   mMergeEvents = mergeEvents();
 #endif
   const size_t size = mPartialBytes + received;
@@ -211,7 +216,12 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary) {
     }
     const char *name = buffer + position + sizeof(event);
     if constexpr (PRIVATE_LIBINOTIFY) {
-      mSubscriptions.front()->queue(event.wd, event, name);
+      // libinotify already applied its queue policy before writing to the socket.
+      auto *subscription = mSubscriptions.front();
+      if (!subscription->mOverflowQueued) {
+        subscription->append(event, name);
+        subscription->mOverflowQueued = (event.mask & IN_Q_OVERFLOW) != 0;
+      }
     } else {
       mDeliveries.clear();
       mDispatch.route(event.wd, event.mask, mDeliveries);
@@ -268,7 +278,7 @@ void InotifyHub::fail(int error) {
   }
 }
 
-int InotifyHub::maxQueuedEvents() const {
+int InotifyHub::queueLimit() const {
 #ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
   return readMaxQueuedEvents();
 #else
@@ -396,26 +406,23 @@ int InotifySubscription::instanceDescriptor() {
   return mHub->mThread.joinable() ? -1 : mHub->kernelDescriptor();
 }
 
-int InotifySubscription::addWatch(const char *path, uint32_t mask) {
+int InotifySubscription::addWatch(const char *path, uint32_t mask, WatchError &streamError) {
   int descriptor = -1;
   int error = 0;
   {
     CancellationGuard uncancelled;
     std::unique_lock<std::mutex> lock(mHub->mMutex);
-    if constexpr (PRIVATE_LIBINOTIFY) return inotify_add_watch(mHub->mKernel.get(), path, mask);
+    if constexpr (PRIVATE_LIBINOTIFY) {
+      if (!mHub->mFailed) return inotify_add_watch(mHub->mKernel.get(), path, mask);
+    }
     for (;;) {
       mHub->pump();
-      if (mHub->mFailed) {
-        error = mHub->mFailure ? mHub->mFailure : EIO;
-        break;
-      }
-      // A descendant can become another subscription's root. Capture moves from the start so the per-member
-      // masks can linearize its ordinary events and its root moves at the same registration boundary.
+      if (mHub->mFailed) break;
 #ifdef NSFW_TEST_SLOW_1
       pauseTestRegistration(path);
 #endif
       const int kernelDescriptor = inotify_add_watch(mHub->mKernel.get(), path,
-        mask | InotifyHub::WATCH_FLAGS | IN_MOVE_SELF);
+        mask | InotifyHub::WATCH_FLAGS);
       if (kernelDescriptor == -1) {
         error = errno;
         break;
@@ -426,10 +433,7 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask) {
         // first watch on a disjoint directory can overlap a peer's overflow during the syscall.
         InotifyHub::RegistrationBoundary boundary{kernelDescriptor};
         mHub->pump(true, &boundary);
-        if (mHub->mFailed) {
-          error = mHub->mFailure ? mHub->mFailure : EIO;
-          break;
-        }
+        if (mHub->mFailed) break;
         if (boundary.invalidated) {
           // Revalidate at the path. Loss could have hidden removal of the watch that add_watch returned.
           if (!mHub->mDispatch.isWatched(kernelDescriptor)) {
@@ -448,9 +452,14 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask) {
         }
       } catch (const std::exception &) {
         mHub->fail(ENOMEM);
-        error = ENOMEM;
       }
       break;
+    }
+    if (descriptor == -1 && mHub->mFailed) {
+      // Processing a directory creation ahead of an overflow can get here after a peer failed the instance.
+      // Preserve the subscription's first terminal cause even if its event loop hasn't reached the marker yet.
+      streamError = mOverflowQueued ? INOTIFY_QUEUE_OVERFLOW : WatchError{readError(mHub->mFailure)};
+      error = EIO;
     }
   }
   if (descriptor == -1) {
@@ -476,7 +485,7 @@ int InotifySubscription::removeWatch(int descriptor) {
       ignored.mask = IN_IGNORED;
       try {
 #ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
-        mHub->mQueueLimit = maxQueuedEvents();
+        mHub->mQueueLimit = mHub->queueLimit();
 #endif
         queue(descriptor, ignored, "");
         if (removal.last) mHub->removeKernelWatch(removal.kernelDescriptor);
@@ -678,9 +687,9 @@ void InotifySubscription::failReads() {
   setReadable(true);
 }
 
-void InotifySubscription::failHubRead() {
+void InotifySubscription::failHubRead(int error) {
   std::lock_guard<std::mutex> lock(mHub->mMutex);
-  mHub->fail(EIO);
+  mHub->fail(error);
 }
 
 void InotifySubscription::holdHub(const std::string &directory) {

@@ -295,7 +295,7 @@ private:
   void watchSighted(const Sighting &sighting, EmitCreatedEvent emitCreatedEvent);
   bool removeWatch(int wd, uint64_t marker);
   bool freeDroppedWatch();
-  int roomInQueue(size_t queuedBytes);
+  static int roomInQueue(size_t queuedBytes, int limit);
   void discard(InotifyNode *node, EmitCreatedEvent emitCreatedEvent);
   void discardNode(InotifyNode *node, Departure departure, EmitCreatedEvent emitCreatedEvent);
   void markScanIncomplete(InotifyNode *node, bool unreported = false);

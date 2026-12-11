@@ -103,13 +103,14 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     assert.deepEqual(quiet.errors, peer.errors);
   });
 
-  async function overflowStalledSubscription(t, failPeer) {
-    const limit = maxQueuedEventsOrSkip(t);
+  async function overflowStalledSubscription(t, failPeer, limit = maxQueuedEventsOrSkip(t)) {
     if (!limit) return;
     const stalled = await start(watchedPath);
     const healthy = await start(outsidePath);
     await untilLoopWaits('nsfw-test-hold-event-loop', 'nsfw-test-release-event-loop');
     try {
+      // Processing this creation will try to register the directory before the stalled loop reads its overflow.
+      if (failPeer) await mkdirp(path.join(watchedPath, 'new-directory'));
       // The barrier forces a kernel read between bursts. Only the stalled subscription can accumulate them.
       const perBurst = Math.max(1, Math.min(256, Math.floor(limit / 8)));
       for (let pairs = 0; pairs <= limit / 2; pairs += perBurst) {
@@ -117,8 +118,9 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
         await barrier(healthy.events, outsidePath);
       }
       if (failPeer) {
-        fs.writeFileSync(path.join(outsidePath, 'nsfw-test-fail-hub-read'), '');
+        fs.writeFileSync(path.join(outsidePath, 'nsfw-test-fail-hub-allocation'), '');
         await waitUntil(() => healthy.errors.length > 0);
+        assert.match(healthy.errors[0][0], /^Inotify read failed:/);
         assert.equal(healthy.errors[0][1], 'backend-error');
         assert.equal(countInotifyWatches(), 0);
         const fresh = await start(outsidePath);
@@ -136,6 +138,16 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
   }
   it('overflows a stalled subscription while the other drains the shared instance',
     t => overflowStalledSubscription(t, false));
+  it('bounds a stalled subscription at 16,384 events when the kernel limit is unreadable', async function(t) {
+    const cwd = process.cwd();
+    fs.writeFileSync(path.join(outsidePath, 'nsfw-test-hide-inotify-limit'), '');
+    try {
+      process.chdir(outsidePath);
+      await overflowStalledSubscription(t, false, 16384);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
   it('reports a queued overflow and releases the watches when a peer later sees a read failure',
     t => overflowStalledSubscription(t, true));
 

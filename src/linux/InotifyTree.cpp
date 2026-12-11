@@ -436,7 +436,8 @@ void InotifyTree::removeDroppedWatches(int eventsRead) {
   if (mDroppedWatches.empty() || mDeferred) return;
   const size_t queuedBytes = getQueuedBytes();
   if (queuedBytes <= READ_SIZE) {
-    int budget = std::min(eventsRead / 2 + (queuedBytes == 0 ? DROPPED_WATCHES_PER_BATCH : 0), roomInQueue(queuedBytes));
+    int budget = std::min(eventsRead / 2 + (queuedBytes == 0 ? DROPPED_WATCHES_PER_BATCH : 0),
+      roomInQueue(queuedBytes, mSubscription.maxQueuedEvents()));
     budget = std::min(budget, mMarkerCredit);
     for (int removed = 0; removed < budget && !mDroppedWatches.empty();) {
       if (removeWatch(mDroppedWatches.begin()->first, 0)) {
@@ -501,8 +502,7 @@ bool InotifyTree::recordFilterScanFailure(int error, const std::string &path) {
 
 // How many more events the queue takes, less a margin for other processes' events (a quarter of the queue at most, for
 // a small one): the queued bytes over the smallest event size count the queued ones at most.
-int InotifyTree::roomInQueue(size_t queuedBytes) {
-  const int limit = mSubscription.maxQueuedEvents();
+int InotifyTree::roomInQueue(size_t queuedBytes, int limit) {
   const int capacity = limit - std::min(QUEUE_MARGIN, limit / 4);
   const size_t events = queuedBytes / sizeof(struct inotify_event);
   return events < static_cast<size_t>(capacity) ? capacity - static_cast<int>(events) : 0;
@@ -514,9 +514,9 @@ int InotifyTree::roomInQueue(size_t queuedBytes) {
 // directories created at the limit doesn't fill it with the IN_IGNORED of a watch each, besides their own events.
 // Whether one was removed.
 bool InotifyTree::freeDroppedWatch() {
-  if (mDroppedWatches.empty() || roomInQueue(getQueuedBytes()) <= mSubscription.maxQueuedEvents() / 2) {
-    return false;
-  }
+  if (mDroppedWatches.empty()) return false;
+  const int limit = mSubscription.maxQueuedEvents();
+  if (roomInQueue(getQueuedBytes(), limit) <= limit / 2) return false;
   int wd = mDroppedWatches.begin()->first;
   int looked = 0;
   for (auto dropped = mDroppedWatches.begin(); dropped != mDroppedWatches.end() && looked < DROPPED_WATCHES_PER_BATCH;
@@ -966,7 +966,7 @@ void InotifyTree::settleFound() {
       mFound.clear();
       break;
     }
-    if (mMarkerCredit == 0 || roomInQueue(getQueuedBytes()) == 0) {
+    if (mMarkerCredit == 0 || roomInQueue(getQueuedBytes(), mSubscription.maxQueuedEvents()) == 0) {
 #ifdef NSFW_TEST_SLOW_1
       if (mMarkerBatch == 1) {
         int signal = open((mWatchedPath + ".nsfw-test-one-marker").c_str(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -3547,15 +3547,20 @@ bool InotifyTree::InotifyNode::foundByExclusionUpdate() const {
 // Adds this node's watch, removing dropped watches while the limit of watches is reached, see
 // InotifyTree::freeDroppedWatch(). The watch descriptor, or -1 with errno set.
 int InotifyTree::InotifyNode::addWatch(int attributes, const std::string &fullPath) {
-  int watchDescriptor = mTree->mSubscription.addWatch(fullPath.c_str(), attributes);
-  while (watchDescriptor == -1 && errno == ENOSPC) {
-    if (!mTree->freeDroppedWatch()) {
-      errno = ENOSPC;
-      break;
+  WatchError streamError;
+  for (;;) {
+    const int descriptor = mTree->mSubscription.addWatch(fullPath.c_str(), attributes, streamError);
+    if (descriptor != -1) return descriptor;
+    if (!streamError.message.empty()) {
+      mTree->setError(streamError);
+      errno = EIO;
+      return -1;
     }
-    watchDescriptor = mTree->mSubscription.addWatch(fullPath.c_str(), attributes);
+    if (errno != ENOSPC) return -1;
+    if (!mTree->freeDroppedWatch()) break;
   }
-  return watchDescriptor;
+  errno = ENOSPC;
+  return -1;
 }
 
 void InotifyTree::InotifyNode::handleWatchFailure(int error, const std::string &fullPath) {

@@ -130,6 +130,17 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
     noErrors(...watchers);
   });
 
+  it('adds IN_MOVE_SELF to a descendant when another subscription makes it a root', async function() {
+    const rootMoveWatches = () => readDescriptors(fd => fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))
+      .flatMap(info => [...info.matchAll(/^inotify wd:.*? mask:([\da-f]+)/gm)])
+      .filter(match => (parseInt(match[1], 16) & 0x800) !== 0).length;
+    await watching(root);
+    assert.strictEqual(rootMoveWatches(), 1);
+    await watching(branch);
+    assert.strictEqual(rootMoveWatches(), 2);
+    assert.strictEqual(countInotifyWatches(), DIRECTORIES.length);
+  });
+
   for (const [order, branchFirst] of ORDERS) {
     describe(`with a watcher of a tree and one of a branch of it, ${order}`, function() {
       it('watches the branch once', async function() {
@@ -411,9 +422,9 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
           if (workerFirst) {
             inWorker = watchingInWorker(root);
             await untilStarted(inWorker);
-            ofMain = await watching(root);
+            ofMain = await watching(branch);
           } else {
-            ofMain = await watching(root);
+            ofMain = await watching(branch);
             inWorker = watchingInWorker(root);
             await untilStarted(inWorker);
           }
@@ -427,9 +438,9 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
 
           // With its watcher running.
           await inWorker.worker.terminate();
-          assert.strictEqual(countInotifyWatches(), DIRECTORIES.length);
+          await watchCountReaches(BRANCH_DIRECTORIES.length);
           await createIn(inRoot('src/a/b'), [ofMain]);
-          await createIn(root, [ofMain]);
+          await createIn(branch, [ofMain]);
           noErrors(ofMain);
         } finally {
           await inWorker?.worker.terminate();

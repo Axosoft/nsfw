@@ -514,7 +514,9 @@ void InotifyEventLoop::runTestHook(const inotify_event *event) {
     std::string directory;
     if (mInotifyService->mTree->getPath(directory, event->wd)) mSubscription.holdHub(directory);
   } else if (name == "nsfw-test-fail-hub-read") {
-    mSubscription.failHubRead();
+    mSubscription.failHubRead(EIO);
+  } else if (name == "nsfw-test-fail-hub-allocation") {
+    mSubscription.failHubRead(ENOMEM);
   }
 }
 

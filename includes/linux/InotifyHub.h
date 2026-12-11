@@ -54,7 +54,7 @@ private:
   void pump(bool snapshot = true, RegistrationBoundary *boundary = nullptr);
   ssize_t readBatch(RegistrationBoundary *boundary);
   void fail(int error);
-  int maxQueuedEvents() const;
+  int queueLimit() const;
   void removeKernelWatch(int descriptor);
   // The instance, for a thread to wait for events on; -1 for none, which poll() skips.
   int kernelDescriptor();
@@ -111,8 +111,8 @@ public:
   InotifySubscription &operator=(const InotifySubscription &) = delete;
   ~InotifySubscription();
 
-  // Like inotify_add_watch() with IN_MASK_ADD: the watch descriptor, or -1 with errno set.
-  int addWatch(const char *path, uint32_t mask);
+  // Like inotify_add_watch() with IN_MASK_ADD. A failed stream also supplies the subscription's terminal cause.
+  int addWatch(const char *path, uint32_t mask, WatchError &streamError);
   // Like inotify_rm_watch(): 0, or -1 with errno set to EINVAL for a watch that is gone.
   int removeWatch(int descriptor);
   // What the queue holds, in bytes, once it has everything the kernel queued so far.
@@ -127,14 +127,14 @@ public:
   int instanceDescriptor();
   // Waits for read() to have something to return, for at most timeout milliseconds: whether it has.
   bool waitReadable(int timeout);
-  int maxQueuedEvents() const { return mHub->maxQueuedEvents(); }
+  int maxQueuedEvents() const { return mHub->queueLimit(); }
 
 #ifdef NSFW_TEST_SLOW_1
   // Has the next reads fail with EBADF.
   void failReads();
   // Stops the reader until the fixture creates its release file or one minute passes.
   void holdHub(const std::string &directory);
-  void failHubRead();
+  void failHubRead(int error);
 #endif
 
 private:

@@ -102,22 +102,22 @@ private:
     template <typename Visit>
     void forEach(Visit visit) const {
       for (const auto &page : mPages) {
-        for (int index = 0; index < PAGE_SIZE; ++index) {
+        for (int index = 0; index < OWNERS_PER_PAGE; ++index) {
           if (page.second.owners[index].member != 0) {
-            visit(page.first * PAGE_SIZE + index, page.second.owners[index]);
+            visit(page.first * OWNERS_PER_PAGE + index, page.second.owners[index]);
           }
         }
       }
     }
 
   private:
-    static constexpr int PAGE_SIZE = 64;
+    static constexpr int OWNERS_PER_PAGE = 64;
     struct Page {
-      Owner owners[PAGE_SIZE] = {};
+      Owner owners[OWNERS_PER_PAGE] = {};
       uint32_t used = 0;
     };
 
-    // By the descriptor of their first place over PAGE_SIZE.
+    // By the descriptor of their first place over OWNERS_PER_PAGE.
     std::unordered_map<int, Page> mPages;
   };
   // The watch of a subscriber that found the kernel's added, under a descriptor of its own.

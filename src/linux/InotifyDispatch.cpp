@@ -32,23 +32,23 @@ void InotifyDispatch::unsubscribe(Subscriber subscriber) {
 }
 
 InotifyDispatch::Owner *InotifyDispatch::Owners::find(int kernelDescriptor) {
-  auto page = mPages.find(kernelDescriptor / PAGE_SIZE);
+  auto page = mPages.find(kernelDescriptor / OWNERS_PER_PAGE);
   if (page == mPages.end()) {
     return nullptr;
   }
-  Owner &owner = page->second.owners[kernelDescriptor % PAGE_SIZE];
+  Owner &owner = page->second.owners[kernelDescriptor % OWNERS_PER_PAGE];
   return owner.member != 0 ? &owner : nullptr;
 }
 
 void InotifyDispatch::Owners::insert(int kernelDescriptor, Subscriber subscriber, uint32_t events) {
-  Page &page = mPages[kernelDescriptor / PAGE_SIZE];
-  page.owners[kernelDescriptor % PAGE_SIZE] = { subscriber + 1, events };
+  Page &page = mPages[kernelDescriptor / OWNERS_PER_PAGE];
+  page.owners[kernelDescriptor % OWNERS_PER_PAGE] = { subscriber + 1, events };
   ++page.used;
 }
 
 void InotifyDispatch::Owners::erase(int kernelDescriptor) {
-  auto page = mPages.find(kernelDescriptor / PAGE_SIZE);
-  page->second.owners[kernelDescriptor % PAGE_SIZE] = {};
+  auto page = mPages.find(kernelDescriptor / OWNERS_PER_PAGE);
+  page->second.owners[kernelDescriptor % OWNERS_PER_PAGE] = {};
   if (--page->second.used == 0) {
     mPages.erase(page);
   }

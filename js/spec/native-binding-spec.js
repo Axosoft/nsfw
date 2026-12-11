@@ -204,12 +204,16 @@ describe('Native binding', function() {
   });
 
   it('tells a binary that fails to load from a missing one', async function() {
-    const root = path.join(copies, 'corrupt');
+    // Node normally resolves the installation's path through symlinks before the addon search starts.
+    const root = path.join(await fsp.realpath(copies), 'corrupt');
     fs.mkdirSync(path.join(root, 'build', 'Release'), { recursive: true });
     const file = path.join(root, 'build', 'Release', 'nsfw.node');
     fs.writeFileSync(file, 'not a binary');
-    await assert.rejects(loadFrom(root)(directory, () => {}),
-      error => error.message.startsWith(`nsfw could not load its native binding from ${file}: `) &&
-        error.cause.code === 'ERR_DLOPEN_FAILED');
+    const prefix = `nsfw could not load its native binding from ${file}: `;
+    await assert.rejects(loadFrom(root)(directory, () => {}), error => {
+      assert.strictEqual(error.message.slice(0, prefix.length), prefix);
+      assert.strictEqual(error.cause?.code, 'ERR_DLOPEN_FAILED');
+      return true;
+    });
   });
 });

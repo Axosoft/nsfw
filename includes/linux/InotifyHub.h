@@ -96,7 +96,7 @@ public:
   // Like inotify_rm_watch(): 0, or -1 with errno set to EINVAL for a watch that is gone.
   int removeWatch(int descriptor);
   // What the queue holds, in bytes, once it has everything the kernel queued so far.
-  int queuedBytes();
+  size_t queuedBytes();
   // Like read() on a non-blocking inotify descriptor: whole events, or -1 with errno set, EAGAIN when none is queued.
   ssize_t read(char *buffer, size_t size);
   // Readable while read() has something to return, an error included.
@@ -139,7 +139,7 @@ private:
   size_t mHead = 0;
   // Where the last event queued starts, NO_EVENT once it is read or when it can't be repeated.
   size_t mLastEvent = NO_EVENT;
-  int mQueuedEvents = 0;
+  size_t mQueuedEvents = 0;
   bool mOverflowQueued = false;
   bool mReadable = false;
 #ifdef NSFW_TEST_SLOW_1

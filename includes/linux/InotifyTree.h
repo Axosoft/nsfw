@@ -68,7 +68,7 @@ public:
   void startRead(size_t bytesRead);
   uint64_t readPosition(size_t offset) const { return mBytesHandled + offset; }
   // What the subscription holds, in bytes.
-  int getQueuedBytes();
+  size_t getQueuedBytes();
   bool removeDroppedWatch(int wd);
   void removeDroppedWatches(int eventsRead);
   void retryWatches(EmitCreatedEvent emitCreatedEvent);
@@ -295,7 +295,7 @@ private:
   void watchSighted(const Sighting &sighting, EmitCreatedEvent emitCreatedEvent);
   bool removeWatch(int wd, uint64_t marker);
   bool freeDroppedWatch();
-  int roomInQueue(int queuedBytes);
+  int roomInQueue(size_t queuedBytes);
   void discard(InotifyNode *node, EmitCreatedEvent emitCreatedEvent);
   void discardNode(InotifyNode *node, Departure departure, EmitCreatedEvent emitCreatedEvent);
   void markScanIncomplete(InotifyNode *node, bool unreported = false);

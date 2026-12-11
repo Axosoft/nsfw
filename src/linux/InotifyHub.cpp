@@ -353,11 +353,11 @@ int InotifySubscription::removeWatch(int descriptor) {
   return 0;
 }
 
-int InotifySubscription::queuedBytes() {
+size_t InotifySubscription::queuedBytes() {
   CancellationGuard uncancelled;
   std::lock_guard<std::mutex> lock(mHub->mMutex);
   mHub->pump();
-  return static_cast<int>(std::min<size_t>(queuedSize(), INT_MAX));
+  return queuedSize();
 }
 
 ssize_t InotifySubscription::read(char *buffer, size_t size) {
@@ -466,7 +466,7 @@ void InotifySubscription::queue(int descriptor, const inotify_event &kernelEvent
     queueOverflow();
     return;
   }
-  if (mQueuedEvents >= mHub->mMaxQueuedEvents) {
+  if (mQueuedEvents >= static_cast<size_t>(mHub->mMaxQueuedEvents)) {
     queueOverflow();
     return;
   }

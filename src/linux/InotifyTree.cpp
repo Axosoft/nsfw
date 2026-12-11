@@ -419,7 +419,7 @@ InotifyTree::InotifyNode *InotifyTree::findMovedNode(int wd, const std::string &
 }
 
 // How many bytes of events are waiting to be read, with everything the kernel queued so far among them.
-int InotifyTree::getQueuedBytes() {
+size_t InotifyTree::getQueuedBytes() {
   return mSubscription.queuedBytes();
 }
 
@@ -432,7 +432,7 @@ int InotifyTree::getQueuedBytes() {
 // freeDroppedWatch().
 void InotifyTree::removeDroppedWatches(int eventsRead) {
   if (mDroppedWatches.empty() || mDeferred) return;
-  int queuedBytes = getQueuedBytes();
+  const size_t queuedBytes = getQueuedBytes();
   if (queuedBytes <= READ_SIZE) {
     int budget = std::min(eventsRead / 2 + (queuedBytes == 0 ? DROPPED_WATCHES_PER_BATCH : 0), roomInQueue(queuedBytes));
     budget = std::min(budget, mMarkerCredit);
@@ -499,9 +499,11 @@ bool InotifyTree::recordFilterScanFailure(int error, const std::string &path) {
 
 // How many more events the queue takes, less a margin for other processes' events (a quarter of the queue at most, for
 // a small one): the queued bytes over the smallest event size count the queued ones at most.
-int InotifyTree::roomInQueue(int queuedBytes) {
+int InotifyTree::roomInQueue(size_t queuedBytes) {
   int margin = std::min(QUEUE_MARGIN, mMaxQueuedEvents / 4);
-  return std::max(0, mMaxQueuedEvents - queuedBytes / (int)sizeof(struct inotify_event) - margin);
+  const int capacity = mMaxQueuedEvents - margin;
+  const size_t events = queuedBytes / sizeof(struct inotify_event);
+  return events < static_cast<size_t>(capacity) ? capacity - static_cast<int>(events) : 0;
 }
 
 // Removes a dropped watch when the limit of watches is reached: they still count against it. An excluded directory's
@@ -809,7 +811,7 @@ void InotifyTree::finishRead(int eventsRead, size_t bytesRead) {
     mMarkerCredit = mMarkerBatch;
     return;
   }
-  int queued = getQueuedBytes();
+  const size_t queued = getQueuedBytes();
   mMarkerCredit = queued == 0 ? mMarkerBatch : std::min(mMarkerBatch, std::max(1, eventsRead / 2));
   if (!mRemovedWatches.empty() && queued == 0) {
     mRemovedWatches.clear();
@@ -908,7 +910,7 @@ void InotifyTree::retryChangedEntry() {
   // Only the reader samples this prefix, between dispatched reads. Later events cannot extend it.
   auto &first = mChangedEntries.front();
   if (mReadRemoval <= first.afterRemoval && (!first.afterBytes || mBytesHandled < first.afterBytes)) {
-    int queued = getQueuedBytes();
+    const size_t queued = getQueuedBytes();
     if (queued != 0) {
       if (!first.afterBytes) first.afterBytes = mBytesHandled + queued;
       return;

@@ -121,11 +121,12 @@ int pendingBytes(int descriptor) {
 void pauseTestRegistration(const char *path, const char *fixture) {
   const char *name = std::strrchr(path, '/');
   if (!name || std::strcmp(name + 1, fixture) != 0) return;
-  const std::string directory(path);
-  FileDescriptor waiting(open((directory + "/waiting").c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
+  // Keep the handshake outside this watch so it can't supply the first event for a newly installed descriptor.
+  const std::string prefix(path);
+  FileDescriptor waiting(open((prefix + ".waiting").c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
   if (!waiting.isOpen()) return;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(1);
-  const std::string release = directory + "/release";
+  const std::string release = prefix + ".release";
   while (std::chrono::steady_clock::now() < deadline && access(release.c_str(), F_OK) < 0 && errno == ENOENT) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
@@ -241,14 +242,10 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary, size_t *eventsRead
       bool forJoin = false;
       if (boundary) {
         if (event.mask & IN_Q_OVERFLOW) {
-          if (!boundary->registered) {
-            boundary->recheck = true;
-            if (!boundary->pending.empty()) {
-              // The join saw events before this loss. The overflow may also have hidden the old watch's end.
-              finishRegistrationEvents(*boundary, -1);
-              mSubscriptions[boundary->subscriber]->loseEvents();
-            }
-          }
+          // This loss follows the pre-add drain. Every event for the new member could have been dropped,
+          // even if its watch still exists and no record for its descriptor survives.
+          finishRegistrationEvents(*boundary, -1);
+          mSubscriptions[boundary->subscriber]->loseEvents();
         } else if (event.wd == boundary->kernelDescriptor && !mDispatch.removalPending(event.wd)) {
           if (event.mask & IN_IGNORED) {
             finishRegistrationEvents(*boundary, -1);
@@ -536,8 +533,8 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask, WatchError &s
           break;
         }
         if (exact && boundary.recheck && !boundary.registered && previous == -1) {
-          // An overflow may have hidden the watch's removal. Confirm it at the path while it can still
-          // queue events. Removing a live watch or draining before this syscall would lose that interval.
+          // An IN_IGNORED can end the previous generation during the syscall. Confirm the watch at its
+          // path without interrupting the events that a live replacement can still queue.
           previous = kernelDescriptor;
           continue;
         }

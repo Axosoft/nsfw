@@ -482,6 +482,10 @@ If the kernel queue overflows (`fs.inotify.max_queued_events`), every active sub
 that instance receives a loss notification. A directory watcher stops and reports `events-lost` to `errorCallback`
 (or `root-changed` if its root has disappeared). A single-file watcher follows its existing recovery procedure
 and rechecks the file. A subscription whose own queue fills handles the loss independently.
+While a watcher is starting, an overflow after the last queue drain before registration can also reach its
+error callback, even if the kernel dropped every event for its directory. A watcher that starts after the
+overflow was drained can receive events normally. If the system denies the queue-size query and sustained
+traffic prevents a watcher from determining which events preceded a change to its watches, that watcher reports loss.
 NSFW uses the operating system's event limit for each subscription queue. If
 `/proc/sys/fs/inotify/max_queued_events` is unavailable, the local limit is 16,384 events. A stalled watcher
 that exceeds this limit reports `events-lost` while other subscriptions continue draining.

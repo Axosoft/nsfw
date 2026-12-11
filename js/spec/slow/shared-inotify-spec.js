@@ -67,26 +67,40 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     }
   });
 
-  it('starts on a disjoint root when a peer overflows before its first kernel watch is installed', async function(t) {
+  async function overflowAtAdmission(t, phase) {
     const limit = maxQueuedEventsOrSkip(t);
     if (!limit) return;
     const peer = await start(watchedPath);
-    const disjoint = path.join(outsidePath, 'nsfw-test-pause-after-drain');
+    const before = countInotifyWatches();
+    const disjoint = path.join(outsidePath, `nsfw-test-pause-${phase}`);
     await mkdirp(disjoint);
     const starting = start(disjoint);
-    const release = path.join(disjoint, 'release');
     try {
-      await waitUntil(() => fs.existsSync(path.join(disjoint, 'waiting')), { message: 'No pending registration' });
+      await waitUntil(() => fs.existsSync(`${disjoint}.waiting`), { message: 'No pending registration' });
+      assert.equal(countInotifyWatches(), before + (phase === 'after-add' ? 1 : 0));
       createAndRemove(Math.ceil(limit / 2) + 1);
+      createAndRemove(1, disjoint, 'transient-at-overflow');
     } finally {
-      fs.writeFileSync(release, '', { flag: 'wx' });
+      fs.writeFileSync(`${disjoint}.release`, '', { flag: 'wx' });
     }
     const late = await starting;
+    const lost = [['Inotify event queue overflowed, events were lost', 'events-lost']];
     await waitUntil(() => peer.errors.length > 0);
-    assert.equal(peer.errors[0][1], 'events-lost');
-    await barrier(late.events, disjoint);
-    assert.deepEqual(late.errors, []);
-  });
+    assert.deepEqual(peer.errors, lost);
+    if (phase === 'before-add') {
+      await barrier(late.events, disjoint);
+      assert.deepEqual(late.errors, []);
+    } else {
+      await waitUntil(() => late.errors.length > 0, { message: 'No loss callback for the starting watcher' });
+      assert.deepEqual(late.errors, lost);
+    }
+  }
+
+  it('starts a disjoint watcher after draining an earlier overflow', t => overflowAtAdmission(t, 'before-add'));
+  it('reports loss to a new watcher when the queue fills between its last drain and the syscall',
+    t => overflowAtAdmission(t, 'after-drain'));
+  it('reports loss to a new watcher when every record for its installed watch was dropped',
+    t => overflowAtAdmission(t, 'after-add'));
 
   it('delivers transient files from the first watch installed on a disjoint root', async function() {
     const peer = await start(watchedPath);
@@ -95,11 +109,11 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     const starting = start(disjoint);
     const transient = path.join(disjoint, 'transient');
     try {
-      await waitUntil(() => fs.existsSync(path.join(disjoint, 'waiting')), { message: 'No installed watch' });
+      await waitUntil(() => fs.existsSync(`${disjoint}.waiting`), { message: 'No installed watch' });
       fs.writeFileSync(transient, '', { flag: 'wx' });
       fs.unlinkSync(transient);
     } finally {
-      fs.writeFileSync(path.join(disjoint, 'release'), '', { flag: 'wx' });
+      fs.writeFileSync(`${disjoint}.release`, '', { flag: 'wx' });
     }
     const late = await starting;
     await barrier(late.events, disjoint);
@@ -112,7 +126,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
   it('keeps events before a join with the peer that already watches the directory', async function() {
     const shared = path.join(watchedPath, 'nsfw-test-pause-before-add');
     await mkdirp(shared);
-    const waiting = path.join(shared, 'waiting');
+    const waiting = `${shared}.waiting`;
     fs.writeFileSync(waiting, '', { flag: 'wx' });
     const peer = await start(watchedPath);
     fs.unlinkSync(waiting);
@@ -123,7 +137,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       fs.writeFileSync(file, '', { flag: 'wx' });
       fs.unlinkSync(file);
     } finally {
-      fs.writeFileSync(path.join(shared, 'release'), '', { flag: 'wx' });
+      fs.writeFileSync(`${shared}.release`, '', { flag: 'wx' });
     }
     const late = await joining;
     await Promise.all([peer, late].map(({ events }) => barrier(events, shared)));
@@ -144,7 +158,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       await mkdirp(directory);
       await barrier(child.events, directory);
       touch('nsfw-test-release-event-loop');
-      await waitUntil(() => fs.existsSync(path.join(directory, 'waiting')), { message: 'No installed parent watch' });
+      await waitUntil(() => fs.existsSync(`${directory}.waiting`), { message: 'No installed parent watch' });
       const file = path.join(directory, 'transient');
       fs.writeFileSync(file, '', { flag: 'wx' });
       fs.unlinkSync(file);
@@ -153,7 +167,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       fs.renameSync(source, path.join(watchedPath, 'destination'));
     } finally {
       touch('nsfw-test-release-event-loop');
-      if (fs.existsSync(directory)) fs.writeFileSync(path.join(directory, 'release'), '', { flag: 'wx' });
+      if (fs.existsSync(directory)) fs.writeFileSync(`${directory}.release`, '', { flag: 'wx' });
     }
     await Promise.all([barrier(parent.events, watchedPath), barrier(child.events, directory)]);
     for (const { events } of [parent, child]) {
@@ -206,11 +220,11 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       const before = countInotifyWatches();
       const starting = start(joining);
       try {
-        await waitUntil(() => fs.existsSync(path.join(joining, 'waiting')), { message: 'No pending registration' });
+        await waitUntil(() => fs.existsSync(`${joining}.waiting`), { message: 'No pending registration' });
         assert.equal(countInotifyWatches(), before + 1);
         for (const directory of directories) createAndRemove(pairs, directory, name);
       } finally {
-        fs.writeFileSync(path.join(joining, 'release'), '', { flag: 'wx' });
+        fs.writeFileSync(`${joining}.release`, '', { flag: 'wx' });
       }
       if (exceedBudget) {
         await assert.rejects(starting, /unable to start watching/);

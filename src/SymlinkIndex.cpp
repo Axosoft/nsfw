@@ -301,7 +301,7 @@ void SymlinkIndex::eventHappened(Change change, bool renamed, const std::string 
       for (size_t deleted = 0; deleted < fromSide; ++deleted) {
         if (derived[deleted].change != Change::DELETED || derived[deleted].directory != derived[created].directory ||
           derived[deleted].name != derived[created].name) continue;
-        derived[deleted].change = Change::MODIFIED;
+        derived[deleted].change = Change::REPLACED;
         derived[deleted].targetDirectory = derived[created].targetDirectory;
         derived[deleted].targetName = derived[created].targetName;
         derived.erase(derived.begin() + created--);
@@ -338,6 +338,7 @@ void SymlinkIndex::reconcile(const std::string &key, const std::set<std::string>
       (change == Change::DELETED ? oldTarget : *link.targetKey) == key;
     const bool above = exact.count(linkKey) == 0;
     auto show = [&](Change shown) {
+      if (shown == Change::MODIFIED && oldTarget != *link.targetKey) shown = Change::REPLACED;
       link.shown = shown != Change::DELETED;
       if (shown == Change::DELETED ? wasReported : isReported) emit(shown, entry, derived);
     };
@@ -352,7 +353,7 @@ void SymlinkIndex::reconcile(const std::string &key, const std::set<std::string>
         show(Change::CREATED);
       } else if (renamedTo) {
         // Saved by renaming another file over it.
-        show(Change::MODIFIED);
+        show(Change::REPLACED);
       }
     } else if (above && change == Change::CREATED && plainDirectory) {
       // The creation of the target comes with what the directory holds.
@@ -361,7 +362,7 @@ void SymlinkIndex::reconcile(const std::string &key, const std::set<std::string>
     } else if (!link.shown && present) {
       show(Change::CREATED);
     } else if (link.shown && *link.targetKey != oldTarget) {
-      show(Change::MODIFIED);
+      show(Change::REPLACED);
     }
   }
 }

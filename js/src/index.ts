@@ -1,92 +1,10 @@
 import { promises as fs, Stats } from 'fs';
 import path = require('path');
+import { loadDefaultBinding, NativeBinding, resolveBinding } from './native-binding';
 
 type Implementation = nsfw.NSFW;
 
-type OptionalNativeOptions = 'nativeBinding' | 'maxQueuedEvents' | 'coalesceEvents' | 'errorCallback' |
-  'gitignoreConfig';
-
-interface NativeBinding {
-  // recursive: internal, false only reports the entries of watchPath itself, and follows no symlink. Defaults to true.
-  new (watchPath: string, eventCallback: EventCallback,
-    options: Required<Omit<nsfw.Options, OptionalNativeOptions>> & {
-      gitignoreConfig?: nsfw.GitignoreConfig;
-      recursive?: boolean;
-      maxQueuedEvents?: number;
-      coalesceEvents?: boolean;
-      errorCallback: (error: unknown, details?: nsfw.WatchErrorDetails) => void;
-    }): Implementation;
-  getAllocatedInstanceCount?: () => number;
-}
-
 type EventCallback = (events: nsfw.FileChangeEvent[]) => void;
-
-// webpack rewrites a require() of a computed path into a lookup among the modules it bundled, which never finds a .node
-// file on disk.
-declare const __webpack_require__: unknown;
-declare const __non_webpack_require__: NodeJS.Require;
-const runtimeRequire: NodeJS.Require = typeof __webpack_require__ === 'function' ? __non_webpack_require__ : require;
-
-// require() caches by resolved file name, so every watcher of a file in a thread shares one addon. Distinct files, such
-// as copies of the same binary, are separate addons with separate state.
-function loadBindingFile(file: string): NativeBinding {
-  try {
-    return runtimeRequire(file) as NativeBinding;
-  } catch (error) {
-    throw bindingLoadError(file, (error as Error).message, error);
-  }
-}
-
-function bindingLoadError(file: string, reason: string, cause?: unknown): Error {
-  return new Error(`nsfw could not load its native binding from ${file}: ${reason}`, { cause });
-}
-
-// Loaded on first use, so that importing nsfw works where only an explicit nativeBinding can locate the addon.
-let defaultBinding: NativeBinding | undefined;
-function loadDefaultBinding(): NativeBinding {
-  if (defaultBinding === undefined) {
-    let file: string;
-    try {
-      // A local build in build/Release wins over the prebuilt binary for this platform in prebuilds/.
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      file = require('node-gyp-build').path(path.join(__dirname, '..', '..'));
-    } catch (error) {
-      throw new Error(`nsfw could not find its native binding (${(error as Error).message.trim()}). Set the ` +
-        'nativeBinding option or the NSFW_NATIVE_BINDING environment variable to the absolute path of its .node file.',
-      { cause: error });
-    }
-    defaultBinding = loadBindingFile(file);
-  }
-  return defaultBinding;
-}
-
-// require() runs a file without the .node extension as JavaScript, tries other files and directories when the one
-// named is missing, and resolves a relative path against a working directory that a packaged app rarely controls.
-async function loadBindingPath(file: string, invalid: string): Promise<NativeBinding> {
-  if (!path.isAbsolute(file) || path.extname(file) !== '.node') throw new TypeError(invalid);
-  const stats = await fs.stat(file).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined;
-    throw bindingLoadError(file, error.code ?? error.message, error);
-  });
-  if (!stats?.isFile()) throw bindingLoadError(file, 'no such file');
-  return loadBindingFile(file);
-}
-
-async function resolveBinding(nativeBinding: unknown): Promise<NativeBinding> {
-  if (nativeBinding === undefined) {
-    const fromEnvironment = process.env.NSFW_NATIVE_BINDING;
-    return fromEnvironment ?
-      loadBindingPath(fromEnvironment, 'NSFW_NATIVE_BINDING must be the absolute path to a .node file.') :
-      loadDefaultBinding();
-  }
-  const invalid = 'nativeBinding must be the absolute path to a .node file or the addon loaded from one.';
-  if (typeof nativeBinding === 'string') return loadBindingPath(nativeBinding, invalid);
-  // The addon exports the watcher class itself.
-  if (typeof nativeBinding === 'function' && typeof nativeBinding.prototype?.start === 'function') {
-    return nativeBinding as NativeBinding;
-  }
-  throw new TypeError(invalid);
-}
 
 const isWin32 = process.platform === 'win32';
 
@@ -994,12 +912,9 @@ namespace nsfw {
      */
     maxQueuedEvents?: number;
     /**
-     * Drops a `MODIFIED` event while an event of the same path and kind, `CREATED` or `MODIFIED`, waits to be
-     * delivered: that one goes out in the same batch, so a callback that reads the file sees the last write either
-     * way. A creation, removal or rename of the path, or of a directory above it, ends that, so a modification is
-     * never dropped for an event of another entry that had the path before; a file created and removed is still
-     * reported as both. Dropped events don't count towards `maxQueuedEvents`. See "Coalescing events" in the README.
-     * Only for a watched directory: a watched file reports the same events either way. Defaults to false.
+     * Coalesces modifications of the same reported path and kind within a pending native batch of a directory
+     * watcher. Structural changes and changes to filtering end a match. Defaults to false.
+     * See "Coalescing events" in the README.
      */
     coalesceEvents?: boolean;
   }

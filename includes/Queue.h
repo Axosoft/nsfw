@@ -102,9 +102,7 @@ public:
   bool overflowed();
   void resetOverflow();
 
-  // Drops a modification of a path whose creation or modification, of an entry of the same kind, is still queued: it
-  // goes out with that one anyway. A creation, removal or rename of the path or of a directory above it ends that, so
-  // a modification is never folded into one of an earlier entry at the path. Set before the watcher starts.
+  // Coalesce same-path, same-kind modifications only while their native batch is queued. Set before start.
   void setCoalescing(bool coalescing);
 
   // What wakes the delivery thread of the run that watches, which sleeps until one of them comes instead of checking
@@ -135,8 +133,14 @@ public:
   EventQueue();
 
 private:
+  struct EventContext {
+    uint64_t epoch;
+    std::shared_ptr<PathFilter> filter;
+    bool watcherNotesEntries;
+    uint64_t visibility;
+  };
   void judge(
-    uint64_t eventEpoch,
+    const EventContext &context,
     const EventType type,
     const std::string &fromDirectory,
     const std::string &fromFile,
@@ -146,7 +150,7 @@ private:
     PathFilter::Kind kind,
     PathFilter::EntryKindHint entryKind
   );
-  void judgeDerived(uint64_t eventEpoch, const SymlinkIndex::Derived &derived);
+  void judgeDerived(const EventContext &context, const SymlinkIndex::Derived &derived);
   // Moved out under the lock, and freed once it is released: it can be as many events as the limit.
   struct Dropped {
     std::deque<std::unique_ptr<Event>> queued;
@@ -159,22 +163,26 @@ private:
   std::size_t deliverableLocked() const { return mHolding ? mHeldFrom : queue.size(); }
   bool flushDueLocked() const;
   bool coalescedLocked(
+    const EventContext &context,
     const EventType type,
     const std::string &fromDirectory,
     const std::string &fromFile,
     const std::string &toDirectory,
     const std::string &toFile,
-    PathFilter::Kind kind
+    PathFilter::Kind kind,
+    bool replaced
   );
-  void forgetCoalescibleLocked(std::string &path);
+  void forgetCoalescibleLocked(std::string &path, bool includingPath = true);
+  void forgetCoalescible(const std::string &directory, const std::string &name);
   void push(
-    uint64_t epoch,
+    const EventContext &context,
     const EventType type,
     const std::string &fromDirectory,
     const std::string &fromFile,
     const std::string &toDirectory,
     const std::string &toFile,
-    PathFilter::Kind kind
+    PathFilter::Kind kind,
+    bool replaced = false
   );
   std::shared_ptr<PathFilter> mFilter;
   std::shared_ptr<SymlinkIndex> mSymlinks;
@@ -193,8 +201,9 @@ private:
   // Under mutex. With coalescing, the kind of the last creation or modification queued at each path, until a dequeue
   // or a structural change at or above the path. Ordered, so the paths below one are a range.
   bool mCoalescing = false;
+  uint64_t mCoalescingVisibility = 0;
   std::map<std::string, PathFilter::Kind> mCoalescible;
-  // Where the path of an event is joined, so looking one up allocates nothing.
+  // Reuse the buffer for successive path lookups.
   std::string mCoalescingPath;
   // Written under mutex; read without it by enqueue(), which skips the work of a run that has lost events.
   std::atomic<bool> mOverflowed{false};

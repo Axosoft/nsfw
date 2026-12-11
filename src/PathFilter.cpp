@@ -142,6 +142,7 @@ void PathFilter::commitPatterns() {
 
 uint64_t PathFilter::commit(uint64_t upTo) {
   std::lock_guard<std::mutex> lock(mMutex);
+  if (mFilesDiverged) visibilityChanged();
   bool diverged = false;
   auto commitRules = [upTo, &diverged](CachedRules &cached) {
     if (cached.changedAt <= upTo) {
@@ -305,6 +306,7 @@ void PathFilter::refresh(CachedRules &cached, const std::string &file, bool igno
   if (rules != cached.rules || !cached.everRead) {
     cached.rules = std::move(rules);
     cached.changedAt = ++mGeneration;
+    visibilityChanged();
     invalidateDirectories();
     if (mTracksApplied) {
       mFilesDiverged = true;
@@ -878,6 +880,7 @@ void PathFilter::dropBelow(const std::string &entry, bool dropSeen) {
   const std::string key = keyOf(entry);
   invalidateDirectories();
   auto drop = [this](std::map<std::string, CachedRules>::iterator cached) {
+    if (!cached->second.rules.empty() || !cached->second.applied.empty() || cached->second.failed) visibilityChanged();
     if (cached->second.failed) {
       cached->second.stale = true;
       return std::next(cached);
@@ -983,6 +986,7 @@ void PathFilter::moveBelow(const std::string &from, const std::string &to) {
     cached = mDirectoryRules.erase(cached);
   }
   for (auto &entry : moved) {
+    if (!entry.second.rules.empty() || !entry.second.applied.empty() || entry.second.failed) visibilityChanged();
     entry.second.stale = true;
     mDirectoryRules[entry.first] = std::move(entry.second);
   }

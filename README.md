@@ -242,9 +242,8 @@ watcher and rescan what you track. A limit below what one native read can queue 
 Linux, a full buffer on Windows) can overflow even while the thread is idle. Each event takes a few hundred bytes
 natively. Default `1000000`; a positive integer. Only for a watched directory: a watched file keeps the default, and
 recovers from an overflow on its own, see [Watching a single file](#watching-a-single-file).
-- coalesceEvents: when `true`, a `MODIFIED` event is dropped while an event of the same path and kind, `CREATED` or
-`MODIFIED`, waits to be delivered, see [Coalescing events](#coalescing-events). Default `false`, which reports every
-event. Only for a watched directory: a watched file reports the same events either way.
+- coalesceEvents: enables per-path coalescing for directory watchers. Defaults to `false`.
+See [Coalescing events](#coalescing-events).
 
 ### Reloading Git ignore rules
 
@@ -268,29 +267,24 @@ repository has no Git ignore rules to refresh.
 
 ### Coalescing events
 
-With `coalesceEvents: true`, a directory watcher drops the modifications that add nothing to an event that still waits
-to be delivered: a burst of writes to a file reaches `eventCallback` as one `MODIFIED` event, and a file created and
-then written to as its `CREATED` event alone. The event kept goes out in the same batch as the ones dropped would have,
-so a callback that reads the file sees what the last write left either way. Dropped events don't count towards
-`maxQueuedEvents`, so writes repeated faster than the thread takes them no longer fill the queue.
+With `coalesceEvents: true`, a directory watcher can report several writes to the same file with one event. The
+first event keeps its place in the batch. Matching uses the path as reported and the entry's `kind`.
 
-An event waits from when the watcher queues it until it delivers the batch it is in, so it can stand for the writes
-of one `debounceMS` at most: a later write is reported in a later batch. The events are matched by path, compared as
-reported, and by `kind`:
-
-| Event | Event of the same path still waiting | Result |
+| Incoming event | Pending native event at the same path | Result |
 | --- | --- | --- |
-| `MODIFIED` | `CREATED` or `MODIFIED` of the same `kind` | Dropped |
-| `MODIFIED` | Of another `kind`, or none | Reported |
-| `CREATED`, `DELETED` or `RENAMED` | Any | Reported |
+| `MODIFIED` | `CREATED` or `MODIFIED` of the same kind | Keep the pending event |
+| `MODIFIED` | A different kind, or none | Queue the modification |
+| `CREATED`, `DELETED` or `RENAMED` | Any | Queue the structural event |
 
-A `CREATED`, `DELETED` or `RENAMED` event ends the matching with the events of its paths (both, for a rename) and of
-every path below them, whatever its `kind`, as a symlink to a directory is a `FILE`. A modification is thus never
-dropped for an event of another entry that had its path before, whether that entry was removed, renamed away,
-replaced, or moved with a directory above it. A creation followed by a removal is still reported as both: short-lived
-files, such as lock files, can be what an application watches for. Events are not reordered, so a modification
-dropped is reported where the event kept stands: before the events of other paths that came in between. A pause or a
-stop drops the events that wait, and the next modification of their paths is reported again.
+A creation, deletion or rename ends the match at that path and below it. A rename affects both paths. This also
+applies to a symlink to a directory, and a reported replacement of a file symlink's target starts a new match at
+the link. A file created and then removed still produces both events. Changes to exclusions or Git ignore rules
+can end a match while the events are pending. Coalescing operates on the events supplied by the platform watcher.
+
+A match lasts until the native delivery thread takes the batch. Later writes start a new batch, even if JavaScript
+has yet to receive the previous one. Suppressed events consume no space in `maxQueuedEvents`. Queued events and
+batches waiting for a busy JavaScript thread can still reach that limit. Pausing or stopping the watcher discards
+pending matches. A single-file watcher always uses the full event stream.
 
 ## Watching a single file
 

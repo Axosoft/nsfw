@@ -4,13 +4,15 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 
-const { DEBOUNCE, WORKDIR: workDir, afterEach, beforeEach, it, sleep, waitForEvent, waitUntil } = require('./common');
+const {
+  DEBOUNCE, QUEUE_OVERFLOW, WORKDIR: workDir, afterEach, barrier, beforeEach, blockThread, it, sleep, waitForEvent,
+  waitUntil
+} = require('./common');
 
 const nsfw = require('../dist');
 
 const { CREATED, MODIFIED, RENAMED } = nsfw.actions;
 const ACTIONS = ['CREATED', 'DELETED', 'MODIFIED', 'RENAMED'];
-const QUEUE_OVERFLOW = 'Event queue exceeded maxQueuedEvents, events were lost';
 
 // The debounce of the watchers that compare: every change a test makes waits it out in one batch, the one after the
 // batch of a primer file.
@@ -63,76 +65,64 @@ describe('Coalescing events', function() {
     .map(describeEvent);
   const count = (events, description) => events.map(describeEvent).filter(event => event === description).length;
 
-  // The rules of the README, applied to the events of one batch: what a watcher with the option has left to drop.
-  function coalesce(events) {
-    const queued = new Map();
-    const forget = at => {
-      for (const key of [...queued.keys()]) {
-        if (key === at || key.startsWith(at + '/')) queued.delete(key);
-      }
-    };
-    return events.filter(event => {
-      const [from, to] = pathsOf(event);
-      if (event.action === MODIFIED) {
-        if (queued.get(from) === event.kind) return false;
-        queued.set(from, event.kind);
-        return true;
-      }
-      forget(from);
-      if (event.action === CREATED) queued.set(from, event.kind);
-      if (to !== undefined) forget(to);
-      return true;
-    });
+  // FSEvents can assign IDs to fixture writes after a watcher has started. A marker outside the measured
+  // directory puts those writes before its stream starts, including when its queue has a small capacity.
+  async function flushFixture() {
+    if (process.platform !== 'darwin') return;
+    const events = [];
+    const setup = await nsfw(workDir, batch => events.push(...batch), { debounceMS: DEBOUNCE });
+    await setup.start();
+    try {
+      await barrier(events, await fsp.realpath(workDir));
+    } finally {
+      await setup.stop();
+    }
   }
 
-  // Watches the directory with the option and without it, makes the changes of steps once the watcher with it has
-  // delivered a first batch, and returns what each reported about them.
-  async function observe(steps, { on: onOptions = {}, off: offOptions = {} } = {}) {
-    let primed;
-    const primedBatch = new Promise(resolve => { primed = resolve; });
+  // Both watchers must deliver the primer before the measured writes. The coalescing watcher must then deliver
+  // those writes in one native batch. Some cases also need an entry's creation observed before the first write.
+  async function observe(steps, { on = {}, off = {}, setup } = {}) {
+    await flushFixture();
     const isMarker = (event, name) => event.file === name && event.directory === watched;
-    const watchers = {};
-    for (const [name, options] of [['on', { ...onOptions, coalesceEvents: true }], ['off', offOptions]]) {
-      const batches = [];
-      const errors = [];
-      watchers[name] = {
-        batches,
-        errors,
-        watcher: await nsfw(watched, batch => {
-          batches.push(batch);
-          if (name === 'on' && batch.some(event => isMarker(event, 'primer'))) primed(batches.length);
-        }, { debounceMS: WINDOW_MS, errorCallback: error => errors.push(error), ...options })
-      };
-    }
+    const watchers = [];
     try {
-      await Promise.all(Object.values(watchers).map(({ watcher }) => watcher.start()));
-      await fsp.writeFile(at('primer'), '');
-      const primerBatches = await primedBatch;
+      for (const options of [{ ...on, coalesceEvents: true }, off]) {
+        const batches = [];
+        const errors = [];
+        const watcher = await nsfw(watched, batch => batches.push(batch),
+          { debounceMS: WINDOW_MS, errorCallback: error => errors.push(error), ...options });
+        watchers.push({ watcher, batches, errors });
+      }
+      const instances = watchers.map(({ watcher }) => watcher);
+      await Promise.all(instances.map(watcher => watcher.start()));
+      if (setup) {
+        const created = await setup();
+        for (const { batches } of watchers) {
+          await waitUntil(() => batches.flat().some(e => e.action === CREATED && e.file === created),
+            { message: `Missing setup creation of ${created}` });
+        }
+      }
+      async function mark(name) {
+        await fsp.writeFile(at(name), '');
+        await Promise.all(watchers.map(async ({ batches, errors }) => {
+          await waitUntil(() => errors.length || batches.some(batch => batch.some(e => isMarker(e, name))),
+            { timeout: WINDOW_MS * 5, message: `Missing ${name} marker` });
+          assert.deepStrictEqual(errors, []);
+        }));
+      }
+      await mark('primer');
+      const starts = watchers.map(({ batches }) => batches.length);
       for (const step of steps) {
-        await step();
+        await step(instances);
         await sleep(STEP_MS);
       }
-      await fsp.writeFile(at('end'), '');
-      for (const { batches, errors } of Object.values(watchers)) {
-        await waitUntil(() => errors.length > 0 || batches.flat().some(event => isMarker(event, 'end')),
-          { timeout: WINDOW_MS * 5, message: 'The end of the changes was not reported' });
-        assert.deepStrictEqual(errors, []);
-      }
-
-      const isChange = event => !isMarker(event, 'primer') && !isMarker(event, 'end');
-      const window = watchers.on.batches.slice(primerBatches);
-      // All of them in one batch, or the option had nothing to drop between the batches.
-      assert.strictEqual(window.length, 1,
-        `The changes took longer than debounceMS: ${JSON.stringify(window.map(batch => batch.map(describeEvent)))}`);
-      const off = watchers.off.batches.flat();
-      const primer = off.findIndex(event => isMarker(event, 'primer'));
-      const end = off.findIndex(event => isMarker(event, 'end'));
-      const on = window[0].filter(isChange);
-      // Nothing it kept could have been dropped.
-      assert.deepStrictEqual(coalesce(on).map(describeEvent), on.map(describeEvent));
-      return { on, off: off.slice(primer + 1, end).filter(isChange) };
+      await mark('end');
+      assert.strictEqual(watchers[0].batches.length - starts[0], 1, 'Expected one native batch after the primer');
+      const [enabled, disabled] = watchers.map(({ batches }, i) =>
+        batches.slice(starts[i]).flat().filter(event => !isMarker(event, 'primer') && !isMarker(event, 'end')));
+      return { on: enabled, off: disabled };
     } finally {
-      await Promise.all(Object.values(watchers).map(({ watcher }) => watcher.stop().catch(() => {})));
+      await Promise.all(watchers.map(({ watcher }) => watcher.stop().catch(() => {})));
     }
   }
 
@@ -174,8 +164,11 @@ describe('Coalescing events', function() {
   });
 
   it('folds no modification into one of a file removed meanwhile', async function() {
-    const { on } = await observe([append('a'), unlink('a'), write('a'), append('a')]);
-    assert.deepStrictEqual(about(on, 'a'), ['MODIFIED a', 'DELETED a', 'CREATED a']);
+    const name = 'recreated';
+    const { on } = await observe([append(name), unlink(name), write(name), append(name)], {
+      setup: async () => { await fsp.writeFile(at(name), ''); return name; }
+    });
+    assert.deepStrictEqual(about(on, name), ['MODIFIED recreated', 'DELETED recreated', 'CREATED recreated']);
   });
 
   it('folds no modification into one of a file renamed away or replaced meanwhile', async function() {
@@ -221,55 +214,98 @@ describe('Coalescing events', function() {
     assert.ok(count(off, 'MODIFIED x.log') >= (reportsEveryWrite ? 3 : 1), about(off, 'x.log').join(', '));
   });
 
-  it('folds no modification under a symlink across a change of the directory it leads to', async function(t) {
-    // Elsewhere a symlink to a directory is not followed.
-    if (process.platform !== 'linux') return t.skip();
-    const outside = path.join(workDir, 'outside');
-    await fsp.mkdir(path.join(outside, 'target'), { recursive: true });
-    await fsp.writeFile(path.join(outside, 'target', 'f'), 'target');
-    await fsp.mkdir(at('real'));
-    await fsp.writeFile(at('real', 'f'), 'real');
-    await fsp.symlink(path.join(outside, 'target'), at('outer'));
-    await fsp.symlink('real', at('inner'));
-    // A directory takes the place of the one a symlink leads to, the second time with the watcher's notice of it.
-    const replace = target => async () => {
-      await fsp.mkdir(path.join(outside, 'replacement'));
-      await fsp.writeFile(path.join(outside, 'replacement', 'f'), 'replacement');
-      await fsp.rename(target, path.join(outside, `replaced-${path.basename(target)}`));
-      await fsp.rename(path.join(outside, 'replacement'), target);
-    };
-    const { on, off } = await observe([
-      append('outer', 'f'), replace(path.join(outside, 'target')), append('outer', 'f'),
-      append('inner', 'f'), replace(at('real')), () => sleep(500), append('inner', 'f')
-    ]);
-    for (const link of ['outer', 'inner']) {
-      assert.strictEqual(count(on, `MODIFIED ${link}/f`), count(off, `MODIFIED ${link}/f`),
-        `${about(on, link, 'real').join(', ')} / ${about(off, link, 'real').join(', ')}`);
-    }
-  });
-
-  // Keeps the thread from taking anything meanwhile, as a busy application does.
-  function blockThread(ms) {
-    const until = Date.now() + ms;
-    while (Date.now() < until) { /* blocks the thread */ }
+  for (const method of ['updateExcludedPatterns', 'updateExcludedPaths', 'reloadGitignore', '.gitignore']) {
+    it(`starts a new match when ${method} makes a replaced file visible again`, async function(t) {
+      // Linux restores the watches on an included subtree. These updates also drain earlier kernel events.
+      if (process.platform !== 'linux') return t.skip();
+      const options = { respectGitignore: method === 'reloadGitignore' || method === '.gitignore' };
+      if (options.respectGitignore) {
+        await fsp.mkdir(at('.git'));
+        await fsp.writeFile(at('.gitignore'), '');
+      }
+      const update = exclude => async watchers => {
+        if (options.respectGitignore) {
+          // A file rule takes effect on the next event without waiting for a subtree to be watched again.
+          await fsp.writeFile(at('.gitignore'), exclude ? 'd/f\n' : '');
+          if (method === 'reloadGitignore') await Promise.all(watchers.map(watcher => watcher.reloadGitignore()));
+        } else {
+          const rule = method === 'updateExcludedPaths' ? at('d') : 'd/';
+          await Promise.all(watchers.map(watcher => watcher[method](exclude ? [rule] : [])));
+        }
+      };
+      const { on, off } = await observe([
+        append('d', 'f'), update(true), unlink('d', 'f'), write('d', 'f'), update(false),
+        append('d', 'f'), append('d', 'f')
+      ], { on: options, off: options });
+      assert.deepStrictEqual(about(off, 'd/f'), Array(3).fill('MODIFIED d/f'));
+      assert.deepStrictEqual(about(on, 'd/f'), Array(2).fill('MODIFIED d/f'));
+    });
   }
 
-  // Whether the changes, made while the thread is busy, overflow a queue that 30 events fill: the first one is
-  // delivered at once, and the others wait out debounceMS together.
-  async function overflows(coalesceEvents, change) {
+  it('preserves a file symlink notification when a rename replaces its target', async function(t) {
+    if (process.platform !== 'linux') return t.skip();
+    await fsp.symlink('a', at('alias'));
+    const { on, off } = await observe([append('a'), rename('renamed-in', 'a'), append('a'), append('a')]);
+    assert.deepStrictEqual(about(off, 'alias'), Array(4).fill('MODIFIED alias'));
+    assert.deepStrictEqual(about(on, 'alias'), Array(2).fill('MODIFIED alias'));
+    assert.deepStrictEqual(about(on, 'alias', 'renamed-in'),
+      ['MODIFIED alias', 'RENAMED renamed-in -> a', 'MODIFIED alias']);
+  });
+
+  it('invalidates children when a directory symlink is removed and recreated', async function(t) {
+    if (process.platform !== 'linux') return t.skip();
+    const target = path.join(workDir, 'outside');
+    await fsp.mkdir(target);
+    await fsp.writeFile(path.join(target, 'f'), '');
+    await fsp.symlink(target, at('link'));
+    const { on, off } = await observe([
+      append('link', 'f'), unlink('link'), () => fsp.symlink(target, at('link')), append('link', 'f')
+    ]);
+    const expected = ['MODIFIED link/f', 'DELETED link', 'CREATED link', 'MODIFIED link/f'];
+    assert.deepStrictEqual(about(off, 'link'), expected);
+    assert.deepStrictEqual(about(on, 'link'), expected);
+  });
+
+  it('reports both writes through a directory symlink whose target was replaced while excluded', async function(t) {
+    if (process.platform !== 'linux') return t.skip();
+    const target = path.join(workDir, 'target');
+    const replacement = path.join(workDir, 'replacement');
+    for (const directory of [target, replacement]) {
+      await fsp.mkdir(directory);
+      await fsp.writeFile(path.join(directory, 'f'), '');
+    }
+    await fsp.symlink(target, at('link'));
+    // Re-inclusion scans the link again, so both kernel streams actually observe the new directory's file.
+    const setExcluded = paths => watchers => Promise.all(watchers.map(w => w.updateExcludedPaths(paths)));
+    const { on, off } = await observe([
+      append('link', 'f'), setExcluded([at('link')]), () => fsp.rename(target, path.join(workDir, 'old')),
+      () => fsp.rename(replacement, target), setExcluded([]), append('link', 'f')
+    ]);
+    assert.deepStrictEqual(about(off, 'link/f'), ['MODIFIED link/f', 'MODIFIED link/f']);
+    assert.deepStrictEqual(about(on, 'link/f'), ['MODIFIED link/f', 'MODIFIED link/f']);
+  });
+
+  async function overflows(coalesceEvents, change, expectOverflow) {
+    await flushFixture();
+    const events = [];
     const errors = [];
-    const watcher = await nsfw(watched, () => {}, {
-      debounceMS: 1000,
-      maxQueuedEvents: 30,
+    const watcher = await nsfw(watched, batch => events.push(...batch), {
+      debounceMS: WINDOW_MS,
+      // Enough for the active paths and both markers, below the number of uncoalesced writes.
+      maxQueuedEvents: 96,
       coalesceEvents,
       errorCallback: (error, details) => errors.push({ message: error.message, details })
     });
     try {
       await watcher.start();
+      await barrier(events, watched);
       change();
-      blockThread(1500);
-      await sleep(1000);
-      return errors;
+      fs.writeFileSync(at('burst-end'), '');
+      blockThread(1000);
+      await waitUntil(() => errors.length || events.some(e => e.file === 'burst-end'),
+        { message: 'Neither a completed burst nor an overflow was delivered' });
+      assert.deepStrictEqual(errors, expectOverflow ?
+        [{ message: QUEUE_OVERFLOW, details: { reason: 'events-lost' } }] : []);
     } finally {
       await watcher.stop().catch(() => {});
     }
@@ -284,32 +320,26 @@ describe('Coalescing events', function() {
         for (const file of files) fs.appendFileSync(at(file), 'x');
       }
     };
-    assert.deepStrictEqual(await overflows(true, writeRepeatedly), []);
+    await overflows(true, writeRepeatedly, false);
     if (reportsEveryWrite) {
-      assert.deepStrictEqual(await overflows(false, writeRepeatedly),
-        [{ message: QUEUE_OVERFLOW, details: { reason: 'events-lost' } }]);
+      await overflows(false, writeRepeatedly, true);
     }
   });
 
   it('still overflows maxQueuedEvents with changes at as many paths', async function() {
-    const errors = await overflows(true, () => {
+    await overflows(true, () => {
       for (let i = 0; i < 200; i++) fs.writeFileSync(at(`unique-${i}`), 'unique');
-    });
-    assert.deepStrictEqual(errors, [{ message: QUEUE_OVERFLOW, details: { reason: 'events-lost' } }]);
+    }, true);
   });
 
   it('reports a modification after a pause that dropped the one it would have been folded into', async function() {
     const events = [];
-    let primed;
-    const primedBatch = new Promise(resolve => { primed = resolve; });
-    const watcher = await nsfw(watched, batch => {
-      events.push(...batch);
-      if (batch.some(event => event.file === 'primer')) primed();
-    }, { debounceMS: WINDOW_MS, coalesceEvents: true });
+    await flushFixture();
+    const watcher = await nsfw(watched, batch => events.push(...batch),
+      { debounceMS: WINDOW_MS, coalesceEvents: true });
     try {
       await watcher.start();
-      await fsp.writeFile(at('primer'), '');
-      await primedBatch;
+      await barrier(events, watched);
       append('a')();
       // Queued, waiting out debounceMS, when the pause drops it.
       await sleep(DEBOUNCE * 2);

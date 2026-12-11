@@ -68,6 +68,7 @@ bool NativeInterface::isWatching() {
 }
 
 std::future<bool> NativeInterface::updateExcludedPaths(const std::vector<std::string> &excludedPaths) {
+  PathFilter::ExclusionUpdate update(*mFilter);
   if (mSymlinks) mSymlinks->setExcludedPaths(excludedPaths);
 #if defined(__linux__) || defined(__FreeBSD__)
   return mNativeInterface->updateExcludedPaths(excludedPaths);
@@ -79,6 +80,7 @@ std::future<bool> NativeInterface::updateExcludedPaths(const std::vector<std::st
 
 // The other watchers only report through the queue, which asks the filter about every event.
 void NativeInterface::updateExcludedPatterns(const std::vector<std::string> &excludedPatterns) {
+  PathFilter::ExclusionUpdate update(*mFilter);
 #if defined(__linux__) || defined(__FreeBSD__)
   mNativeInterface->updateExcludedPatterns(excludedPatterns);
 #else

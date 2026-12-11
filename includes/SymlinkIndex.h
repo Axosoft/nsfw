@@ -29,7 +29,8 @@
 // update exclusions, so every call locks.
 class SymlinkIndex {
 public:
-  enum class Change { CREATED, DELETED, MODIFIED };
+  // REPLACED is delivered as MODIFIED at the link, but starts a new group when modifications are coalesced.
+  enum class Change { CREATED, DELETED, MODIFIED, REPLACED };
 
   // A change to report under a symlink, and the file it leads to, which an ignored target makes ignored too.
   struct Derived {

@@ -7,6 +7,14 @@ const util = require('util');
 exports.DEBOUNCE = 100;
 exports.WORKDIR = path.resolve(__dirname, '../../mockfs');
 
+exports.QUEUE_OVERFLOW = 'Event queue exceeded maxQueuedEvents, events were lost';
+
+// Keeps JavaScript from taking a native batch while a test produces events.
+exports.blockThread = function(ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) { /* blocks the thread */ }
+};
+
 exports.sleep = util.promisify(setTimeout);
 
 // node:test's it() with a timeout of its own, as mocha's this.timeout() gave: --test-timeout would bound every suite

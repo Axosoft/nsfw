@@ -10,6 +10,10 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { promisify } = require('util');
+
+const execFile = promisify(cp.execFile);
+const TIMEOUT_MS = 60000;
 
 const WORKLOADS = {
   // Four files written in turn, so that inotify never merges two writes in a row.
@@ -45,8 +49,8 @@ const WORKLOADS = {
 
 const now = () => Number(process.hrtime.bigint());
 
-// Writes the workload in directory and prints, for each write, its path and when it returned.
-function writer(workload, directory) {
+// Writes the workload in directory and records each write in a trace outside the watched tree.
+function writer(workload, directory, trace) {
   const files = [];
   const indices = new Map();
   const writes = [];
@@ -60,11 +64,13 @@ function writer(workload, directory) {
     writes.push(indices.get(file), now());
   }
   fs.writeFileSync(path.join(directory, 'end'), '');
-  process.stdout.write(JSON.stringify({ files, writes }));
+  fs.writeFileSync(trace, JSON.stringify({ files, writes }));
 }
 
 function peakKiB() {
-  return Number(/^VmHWM:\s+(\d+) kB$/m.exec(fs.readFileSync('/proc/self/status', 'utf8'))[1]);
+  const peak = /^VmHWM:\s+(\d+) kB$/m.exec(fs.readFileSync('/proc/self/status', 'utf8'));
+  if (!peak) throw new Error('VmHWM is missing from /proc/self/status');
+  return Number(peak[1]);
 }
 
 function percentile(sorted, fraction) {
@@ -74,17 +80,24 @@ function percentile(sorted, fraction) {
 // Watches a new directory while a writer process runs the workload, and prints what it measured.
 async function watcher(workload, mode, modulePath) {
   const nsfw = require(modulePath);
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nsfw-coalescing-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nsfw-coalescing-'));
+  const directory = path.join(root, 'watched');
+  const trace = path.join(root, 'writes.json');
+  const controller = new AbortController();
+  let watch;
+  let timer;
   try {
+    fs.mkdirSync(directory);
     for (const file of WORKLOADS[workload].setup) fs.writeFileSync(path.join(directory, file), '');
     // When each path was delivered, in order.
     const deliveries = new Map();
     let events = 0;
-    let ended = false;
-    let error;
-    const watch = await nsfw(directory, batch => {
+    let finish;
+    const complete = new Promise(resolve => { finish = resolve; });
+    watch = await nsfw(directory, batch => {
       const delivered = now();
       events += batch.length;
+      let ended = false;
       for (const event of batch) {
         const file = event.file ?? event.newFile;
         if (file === 'end') ended = true;
@@ -92,20 +105,23 @@ async function watcher(workload, mode, modulePath) {
         if (!times) deliveries.set(file, times = []);
         if (times[times.length - 1] !== delivered) times.push(delivered);
       }
-    }, { coalesceEvents: mode === 'on', errorCallback: failure => { error = failure.message; } });
+      if (ended) finish();
+    }, { coalesceEvents: mode === 'on', errorCallback: finish });
     await watch.start();
     global.gc();
     const cpuBefore = process.cpuUsage();
-    const output = await new Promise((resolve, reject) => {
-      const child = cp.execFile(process.execPath, [__filename, '--writer', workload, directory],
-        { maxBuffer: 1 << 30 }, (failure, stdout) => failure ? reject(failure) : resolve(stdout));
-      child.stdin.end();
-    });
-    while (!ended && !error) await new Promise(resolve => setTimeout(resolve, 10));
-    const cpu = process.cpuUsage(cpuBefore);
-    await watch.stop();
+    timer = setTimeout(() => finish(new Error('Timed out waiting for the end marker')), TIMEOUT_MS);
+    // Sample at delivery. Parsing and sorting the writer's trace later can use more memory than the watcher.
+    const [measurement] = await Promise.all([
+      complete.then(error => {
+        if (error) throw error;
+        return { cpu: process.cpuUsage(cpuBefore), peakMiB: peakKiB() / 1024 };
+      }),
+      execFile(process.execPath, [__filename, '--writer', workload, directory, trace],
+        { signal: controller.signal, timeout: TIMEOUT_MS })
+    ]);
 
-    const { files, writes } = JSON.parse(output);
+    const { files, writes } = JSON.parse(fs.readFileSync(trace, 'utf8'));
     const latencies = [];
     let missed = 0;
     for (let i = 0; i < writes.length; i += 2) {
@@ -124,27 +140,30 @@ async function watcher(workload, mode, modulePath) {
     latencies.sort((a, b) => a - b);
     process.stdout.write(JSON.stringify({
       events,
-      cpuMs: (cpu.user + cpu.system) / 1000,
-      peakMiB: peakKiB() / 1024,
+      cpuMs: (measurement.cpu.user + measurement.cpu.system) / 1000,
+      peakMiB: measurement.peakMiB,
       p50Ms: percentile(latencies, 0.5),
       p99Ms: percentile(latencies, 0.99),
-      missed,
-      error
+      missed
     }));
   } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
+    clearTimeout(timer);
+    controller.abort();
+    if (watch) await watch.stop().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
 function measure(workload, mode, modulePath) {
   const output = cp.execFileSync(process.execPath,
-    ['--expose-gc', __filename, '--watcher', workload, mode, modulePath], { maxBuffer: 1 << 20 });
-  const result = JSON.parse(output);
-  if (result.error) throw new Error(`${workload} ${mode}: ${result.error}`);
-  return result;
+    ['--expose-gc', __filename, '--watcher', workload, mode, modulePath], { timeout: TIMEOUT_MS * 2 });
+  return JSON.parse(output);
 }
 
 function main() {
+  if (process.platform !== 'linux' || !fs.existsSync('/proc/self/status')) {
+    throw new Error('This benchmark requires Linux with /proc/self/status');
+  }
   const [runsArgument = '5', baseline] = process.argv.slice(2);
   const runs = Number(runsArgument);
   if (!Number.isInteger(runs) || runs < 1) {

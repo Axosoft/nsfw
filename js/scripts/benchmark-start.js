@@ -1,7 +1,7 @@
 /* eslint-disable no-console */
 // Measures how long start() takes on a directory tree, how much memory the watcher holds once started and, on Linux,
 // how many inotify watches it takes.
-// Usage: node --expose-gc js/scripts/benchmark-start.js <path> [runs]
+// Usage: node --expose-gc js/scripts/benchmark-start.js <path> [runs] [extra-root ...]
 const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
@@ -14,17 +14,21 @@ function fail(error) {
   process.exit(1);
 }
 
-async function measure(targetPath) {
-  const watcher = await nsfw(targetPath, () => {}, { debounceMS: 500, errorCallback: fail });
+function makeWatchers(roots) {
+  return Promise.all(roots.map(root => nsfw(root, () => {}, { debounceMS: 500, errorCallback: fail })));
+}
+
+async function measure(roots) {
+  const watchers = await makeWatchers(roots);
   gc();
   const rssBefore = process.memoryUsage().rss;
   const startedAt = performance.now();
-  await watcher.start();
+  for (const watcher of watchers) await watcher.start();
   const startMS = performance.now() - startedAt;
   gc();
   const rssDelta = process.memoryUsage().rss - rssBefore;
   const stoppedAt = performance.now();
-  await watcher.stop();
+  for (const watcher of watchers.reverse()) await watcher.stop();
   const stopMS = performance.now() - stoppedAt;
   return { startMS, stopMS, rssDelta };
 }
@@ -40,33 +44,33 @@ function peakRssKiB() {
 }
 
 // Reading fdinfo for a large tree allocates several MiB. Take this sample after recording the timing and peak RSS.
-async function watchCount(targetPath) {
+async function watchCount(roots) {
   const { countInotifyWatches } = require('../spec/common');
-  const watcher = await nsfw(targetPath, () => {}, { errorCallback: fail });
+  const watchers = await makeWatchers(roots);
   const before = countInotifyWatches();
-  await watcher.start();
+  for (const watcher of watchers) await watcher.start();
   try {
     return countInotifyWatches() - before;
   } finally {
-    await watcher.stop();
+    for (const watcher of watchers.reverse()) await watcher.stop();
   }
 }
 
 async function main() {
-  const [targetArg, runsArg = '5'] = process.argv.slice(2);
+  const [targetArg, runsArg = '5', ...extraRoots] = process.argv.slice(2);
   if (!targetArg) {
-    throw new Error('Usage: node --expose-gc js/scripts/benchmark-start.js <path> [runs]');
+    throw new Error('Usage: node --expose-gc js/scripts/benchmark-start.js <path> [runs] [extra-root ...]');
   }
-  const targetPath = path.resolve(targetArg);
+  const roots = [targetArg, ...extraRoots].map(root => path.resolve(root));
   const runs = Number(runsArg);
   if (!Number.isInteger(runs) || runs < 1) {
     throw new Error('runs must be a positive integer');
   }
   // Later runs can reuse memory and filesystem cache populated by the first start.
-  const { rssDelta } = await measure(targetPath);
+  const { rssDelta } = await measure(roots);
   const results = [];
   for (let i = 0; i < runs; ++i) {
-    results.push(await measure(targetPath));
+    results.push(await measure(roots));
   }
   const median = (key) => results.map((result) => result[key]).sort((a, b) => a - b)[Math.floor(runs / 2)];
   console.log(`start_ms=${median('startMS').toFixed(1)}`);
@@ -74,7 +78,7 @@ async function main() {
   console.log(`rss_delta_mb=${(rssDelta / 1024 / 1024).toFixed(1)}`);
   console.log(`max_rss_mb=${(peakRssKiB() / 1024).toFixed(1)}`);
   if (process.platform === 'linux' && fs.existsSync('/proc/self/fdinfo')) {
-    console.log(`watches=${await watchCount(targetPath)}`);
+    console.log(`watches=${await watchCount(roots)}`);
   }
 }
 

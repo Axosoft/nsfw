@@ -16,7 +16,7 @@ import sys
 NODE_WORKER = r"""
 const { readSync, writeSync } = require('node:fs');
 const { performance } = require('node:perf_hooks');
-const [modulePath, tree] = process.argv.slice(1);
+const [modulePath, ...roots] = process.argv.slice(1);
 const nsfw = require(modulePath);
 const ack = Buffer.alloc(1);
 
@@ -33,16 +33,16 @@ function checkpoint(name, startMs = 0) {
 }
 
 async function main() {
-  const watch = await nsfw(tree, () => {}, { errorCallback: fail });
+  const watches = await Promise.all(roots.map(root => nsfw(root, () => {}, { errorCallback: fail })));
   checkpoint('ready');
   global.gc();
   checkpoint('before');
   const start = performance.now();
-  await watch.start();
+  for (const watch of watches) await watch.start();
   checkpoint('active', performance.now() - start);
   global.gc();
   checkpoint('settled');
-  await watch.stop();
+  for (const watch of watches.reverse()) await watch.stop();
 }
 
 main().catch(fail);
@@ -86,9 +86,11 @@ def count_watches(proc):
     return watches
 
 
-def sample(module, tree, binding):
+def sample(module, roots, binding, private):
     env = {**os.environ, "NSFW_NATIVE_BINDING": str(binding)}
-    command = ["node", "--expose-gc", "-e", NODE_WORKER, str(module), str(tree)]
+    if private:
+        env["NSFW_LINUX_SHARED_INOTIFY"] = "0"
+    command = ["node", "--expose-gc", "-e", NODE_WORKER, str(module), *map(str, roots)]
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         proc = Path("/proc") / str(process.pid)
         result = {}
@@ -124,19 +126,27 @@ def main():
     parser.add_argument("tree", type=Path)
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--also", type=Path, action="append", default=[],
+                        help="additional subscription root, repeatable (including the same path)")
+    parser.add_argument("--compare-private", action="store_true",
+                        help="also measure the candidate with NSFW_LINUX_SHARED_INOTIFY=0")
     parser.add_argument("--runs", type=int, default=5, help="number of measured pairs (default: 5)")
     args = parser.parse_args()
     if sys.platform != "linux" or not Path("/proc/self/smaps_rollup").is_file():
         parser.error("Linux with /proc/self/smaps_rollup is required")
     if args.runs < 1:
         parser.error("--runs must be positive")
-    if not args.tree.is_dir():
-        parser.error(f"not a directory: {args.tree}")
+    roots = [root.absolute() for root in [args.tree, *args.also]]
+    for root in roots:
+        if not root.is_dir():
+            parser.error(f"not a directory: {root}")
     module = Path(__file__).resolve().parent.parent / "dist" / "index.js"
     if not module.is_file():
         parser.error("build js/dist first with node js/scripts/build.js")
 
     variants = [("base", args.base.absolute()), ("pr", args.candidate.absolute())]
+    if args.compare_private:
+        variants.append(("private", args.candidate.absolute()))
     for _, binding in variants:
         if not binding.is_file():
             parser.error(f"not a native binding file: {binding}")
@@ -145,7 +155,7 @@ def main():
         order = variants if round_number % 2 else reversed(variants)
         for variant, binding in order:
             try:
-                result = sample(module, args.tree.absolute(), binding)
+                result = sample(module, roots, binding, variant == "private")
             except (OSError, ValueError, RuntimeError) as error:
                 parser.exit(1, f"{variant} round {round_number}: {error}\n")
             if round_number:

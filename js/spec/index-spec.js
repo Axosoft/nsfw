@@ -9,8 +9,8 @@ const path = require('path');
 const { isDeepStrictEqual, promisify } = require('util');
 
 const {
-  DEBOUNCE, WORKDIR: workDir, afterEach, barrier, beforeEach, countInotifyWatches, it, mkdirp, outputFile, remove,
-  sleep, untilNextSecond, waitForEvent, waitUntil, watchCountReaches
+  DEBOUNCE, QUEUE_OVERFLOW, WORKDIR: workDir, afterEach, barrier, beforeEach, blockThread, countInotifyWatches, it,
+  mkdirp, outputFile, remove, sleep, untilNextSecond, waitForEvent, waitUntil, watchCountReaches
 } = require('./common');
 
 const nsfw = require('../dist');
@@ -2480,14 +2480,6 @@ describe('Node Sentinel File Watcher', function() {
           await Promise.allSettled([watch.stop(), other.stop()]);
         }
       });
-    }
-
-    const QUEUE_OVERFLOW = 'Event queue exceeded maxQueuedEvents, events were lost';
-
-    // Keeps the thread from taking anything meanwhile, as a busy application does.
-    function blockThread(ms) {
-      const until = Date.now() + ms;
-      while (Date.now() < until) { /* blocks the thread */ }
     }
 
     // Changes made while the thread is blocked, all at once: the native queue holds them meanwhile.

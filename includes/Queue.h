@@ -5,6 +5,7 @@
 #include <memory>
 #include <deque>
 #include <functional>
+#include <map>
 #include <vector>
 #include <mutex>
 #include <atomic>
@@ -101,6 +102,9 @@ public:
   bool overflowed();
   void resetOverflow();
 
+  // Coalesce same-path, same-kind modifications only while their native batch is queued. Set before start.
+  void setCoalescing(bool coalescing);
+
   // What wakes the delivery thread of the run that watches, which sleeps until one of them comes instead of checking
   // on a timer. WAKE_EVENTS comes with every event queued, or once a hold of them is released, WAKE_FLUSH along with
   // it once a flush is due, see flushDue(), WAKE_ERROR from the watcher when it records an error or from the queue
@@ -129,8 +133,14 @@ public:
   EventQueue();
 
 private:
+  struct EventContext {
+    uint64_t epoch;
+    std::shared_ptr<PathFilter> filter;
+    bool watcherNotesEntries;
+    uint64_t visibility;
+  };
   void judge(
-    uint64_t eventEpoch,
+    const EventContext &context,
     const EventType type,
     const std::string &fromDirectory,
     const std::string &fromFile,
@@ -140,25 +150,39 @@ private:
     PathFilter::Kind kind,
     PathFilter::EntryKindHint entryKind
   );
-  void judgeDerived(uint64_t eventEpoch, const SymlinkIndex::Derived &derived);
+  void judgeDerived(const EventContext &context, const SymlinkIndex::Derived &derived);
   // Moved out under the lock, and freed once it is released: it can be as many events as the limit.
   struct Dropped {
     std::deque<std::unique_ptr<Event>> queued;
     std::vector<std::vector<std::unique_ptr<Event>>> batches;
+    std::map<std::string, PathFilter::Kind> coalescible;
   };
   void dropLocked(Dropped &dropped);
   uint64_t epoch() const { return mEpoch; }
   // What dequeueAll() takes: the events that aren't held.
   std::size_t deliverableLocked() const { return mHolding ? mHeldFrom : queue.size(); }
   bool flushDueLocked() const;
-  void push(
-    uint64_t epoch,
+  bool coalescedLocked(
+    const EventContext &context,
     const EventType type,
     const std::string &fromDirectory,
     const std::string &fromFile,
     const std::string &toDirectory,
     const std::string &toFile,
-    PathFilter::Kind kind
+    PathFilter::Kind kind,
+    bool replaced
+  );
+  void forgetCoalescibleLocked(std::string &path, bool includingPath = true);
+  void forgetCoalescible(const std::string &directory, const std::string &name);
+  void push(
+    const EventContext &context,
+    const EventType type,
+    const std::string &fromDirectory,
+    const std::string &fromFile,
+    const std::string &toDirectory,
+    const std::string &toFile,
+    PathFilter::Kind kind,
+    bool replaced = false
   );
   std::shared_ptr<PathFilter> mFilter;
   std::shared_ptr<SymlinkIndex> mSymlinks;
@@ -174,6 +198,13 @@ private:
   std::size_t mInFlight = 0;
   // The batches dequeued, in order, until JavaScript takes them or a clear() drops them.
   std::deque<std::weak_ptr<EventBatch>> mBatches;
+  // Under mutex. With coalescing, the kind of the last creation or modification queued at each path, until a dequeue
+  // or a structural change at or above the path. Ordered, so the paths below one are a range.
+  bool mCoalescing = false;
+  uint64_t mCoalescingVisibility = 0;
+  std::map<std::string, PathFilter::Kind> mCoalescible;
+  // Reuse the buffer for successive path lookups.
+  std::string mCoalescingPath;
   // Written under mutex; read without it by enqueue(), which skips the work of a run that has lost events.
   std::atomic<bool> mOverflowed{false};
   std::mutex mutex;

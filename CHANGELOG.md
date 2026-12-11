@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Directory watchers can enable `coalesceEvents` to fold repeated modifications of the same path and kind into a
+  pending native creation or modification. Structural events retain their order, including a creation followed by
+  a deletion. Suppressed events do not count towards `maxQueuedEvents`. The option defaults to `false`.
+  See [Coalescing events](README.md#coalescing-events).
+
 ### Changed
 
 - On Linux, a write through a descriptor opened under a name that was then removed, or replaced by a file renamed over

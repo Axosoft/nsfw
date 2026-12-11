@@ -120,6 +120,19 @@ public:
   // the paths below it may have changed.
   uint64_t generation() const { return mGeneration; }
 
+  // The event queue can reuse a filtering decision only within one stable revision. Exclusion updates are
+  // serialized by the run lock and span both the symlink index and the backend. Odd revisions cover that interval.
+  class ExclusionUpdate {
+  public:
+    explicit ExclusionUpdate(PathFilter &filter): mFilter(filter) { ++mFilter.mVisibilityRevision; }
+    ~ExclusionUpdate() { ++mFilter.mVisibilityRevision; }
+    ExclusionUpdate(const ExclusionUpdate &) = delete;
+    ExclusionUpdate &operator=(const ExclusionUpdate &) = delete;
+  private:
+    PathFilter &mFilter;
+  };
+  uint64_t visibilityRevision() const { return mVisibilityRevision; }
+
   // Reads again the ignore files that couldn't be read (no descriptor left, a sharing violation), which may bump the
   // generation; true while some still can't be. A watcher that keeps answers, the Linux one, calls it now and then.
   void retryFailedReads();
@@ -229,6 +242,9 @@ private:
 
   std::atomic<bool> mActive{false};
   std::atomic<uint64_t> mGeneration{0};
+  // A Git rule change can occur during an explicit exclusion update. Preserve the low bit in that case.
+  void visibilityChanged() { mVisibilityRevision += 2; }
+  std::atomic<uint64_t> mVisibilityRevision{0};
   bool mCaseSensitive = true;
   bool mGitignoreCaseSensitive = true;
 

@@ -17,11 +17,10 @@ const prebuilds = [
   'win32-arm64/nsfw.node',
   'win32-x64/nsfw.node'
 ].map(file => `prebuilds/${file}`);
-const required = [...prebuilds, 'package.json', 'js/dist/index.js', 'js/dist/index.d.ts', 'binding.gyp', 'src/NSFW.cpp',
-  'README.md', 'LICENSE', 'CHANGELOG.md'];
-// Leaves headroom for the prebuilds while catching unexpectedly large binaries or stray files. 3.3.0 packed 3033 kB;
-// the Git ignore settings and reload grew it to 3156 kB, nearly all in the nine binaries, with the same 53 files.
-const maxPackedBytes = 3200 * 1024;
+const required = [...prebuilds, 'package.json', 'js/dist/index.js', 'js/dist/index.d.ts', 'js/dist/native-binding.js',
+  'binding.gyp', 'src/NSFW.cpp', 'README.md', 'LICENSE', 'CHANGELOG.md'];
+// The nine prebuilds with event coalescing packed to 3207 kB. Allow for small changes across toolchains.
+const maxPackedBytes = 3264 * 1024;
 
 const tarball = process.argv[2];
 if (!tarball) {

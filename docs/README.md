@@ -19,6 +19,8 @@ const nsfw = require('nsfw');
    - **maxQueuedEvents**: the most events that can wait for the JavaScript thread before the watcher stops with
      `Event queue exceeded maxQueuedEvents, events were lost`; events that fill half of the room left are delivered
      without waiting out **debounceMS**. Default 1000000
+   - **coalesceEvents**: coalesces repeated modifications to the same path and kind within a pending native batch of
+     a directory watcher. Defaults to `false`. See [Coalescing events](../README.md#coalescing-events).
 
 
   Returns a Promise that resolves to the created NSFW Object.

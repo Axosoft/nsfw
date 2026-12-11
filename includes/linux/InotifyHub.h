@@ -1,0 +1,155 @@
+#ifndef NSFW_INOTIFY_HUB_H
+#define NSFW_INOTIFY_HUB_H
+
+#include <sys/inotify.h>
+#include <sys/types.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "FileDescriptor.h"
+#include "InotifyDispatch.h"
+
+class InotifySubscription;
+
+// An inotify instance for the subscriptions that watch through it: each directory has one kernel watch, whichever of
+// them watch it, and each event read goes to the ones it is for, see InotifyDispatch.
+//
+// Its only subscription reads the instance from its own event loop, which the kernel then wakes as it does the loop of
+// a watcher with an instance of its own. From the second one on, a thread of the hub's reads it instead, so each loop
+// only wakes for its own events.
+class InotifyHub {
+public:
+  // Null when the instance can't be had.
+  static std::shared_ptr<InotifyHub> create();
+
+  InotifyHub(const InotifyHub &) = delete;
+  InotifyHub &operator=(const InotifyHub &) = delete;
+  ~InotifyHub();
+
+private:
+  friend class InotifySubscription;
+
+  InotifyHub();
+  bool startThread();
+  void work();
+  void pump();
+  void fail(int error);
+  // The instance, for a thread to wait for events on; -1 for none, which poll() skips.
+  int kernelDescriptor();
+
+  // Not event bits: what every kernel watch is added with, whichever subscription adds it. With IN_MASK_ADD a watch
+  // keeps the flags and the events it has, so a call never takes away what another subscription's asked for.
+  static constexpr uint32_t WATCH_FLAGS = IN_MASK_ADD | IN_ONLYDIR;
+  static constexpr size_t READ_SIZE = 16 * 1024;
+
+  FileDescriptor mKernel;
+  // Has the thread look again at what it waits for, and stop.
+  FileDescriptor mWake;
+  // fs.inotify.max_queued_events, read once: what the kernel's queue holds, and each subscription's.
+  int mMaxQueuedEvents;
+  // Started with the second subscription.
+  std::thread mThread;
+
+  // Guards the rest, and the queue of every subscription. Taken after the event handling lock of a watcher, see
+  // InotifyEventLoop::lockEventHandling(), and never held while taking another lock.
+  std::mutex mMutex;
+  InotifyDispatch mDispatch;
+  // By their number in the dispatch, null where there is none.
+  std::vector<InotifySubscription *> mSubscriptions;
+  // The subscription whose event loop waits on the instance, see InotifySubscription::instanceDescriptor(): while it
+  // is the only one, the thread leaves the instance to it.
+  InotifySubscription *mReader = nullptr;
+  std::vector<InotifyDispatch::Delivery> mDeliveries;
+  std::unique_ptr<char[]> mReadBuffer;
+  bool mStopping = false;
+  // Reading the instance failed, with this error, 0 for an end of file: every subscription's read() fails with it.
+  bool mFailed = false;
+  int mFailure = 0;
+#ifdef NSFW_TEST_SLOW_1
+  bool mHeld = false;
+#endif
+  bool isHeld();
+};
+
+// What a watcher has of an inotify hub: its watches, and a queue of the events for them, with the calls and the
+// guarantees of an inotify instance of its own, which InotifyTree relies on. A watch descriptor is the subscription's,
+// removing a watch queues its IN_IGNORED before the call returns, behind what the watch queued until then, and the
+// queue merges an event that repeats the one before it and overflows like the kernel's.
+//
+// Every call is safe from any thread, and none is a cancellation point, see ~InotifyEventLoop(): a thread cancelled
+// with the hub's lock held would leave it locked for every watcher.
+class InotifySubscription {
+public:
+  // Null when it can't be had: no inotify instance, or no descriptor left.
+  static std::unique_ptr<InotifySubscription> create();
+
+  InotifySubscription(const InotifySubscription &) = delete;
+  InotifySubscription &operator=(const InotifySubscription &) = delete;
+  ~InotifySubscription();
+
+  // Like inotify_add_watch() with IN_MASK_ADD: the watch descriptor, or -1 with errno set.
+  int addWatch(const char *path, uint32_t mask);
+  // Like inotify_rm_watch(): 0, or -1 with errno set to EINVAL for a watch that is gone.
+  int removeWatch(int descriptor);
+  // What the queue holds, in bytes, once it has everything the kernel queued so far.
+  int queuedBytes();
+  // Like read() on a non-blocking inotify descriptor: whole events, or -1 with errno set, EAGAIN when none is queued.
+  ssize_t read(char *buffer, size_t size);
+  // Readable while read() has something to return, an error included.
+  int readyDescriptor() const { return mReady.get(); }
+  // What the event loop waits on besides readyDescriptor(), asked before each wait: the instance, while this is its
+  // only subscription, so read() is what takes the events from it; -1 for nothing, which poll() skips.
+  int instanceDescriptor();
+  // Waits for read() to have something to return, for at most timeout milliseconds: whether it has.
+  bool waitReadable(int timeout);
+  int maxQueuedEvents() const { return mHub->mMaxQueuedEvents; }
+
+#ifdef NSFW_TEST_SLOW_1
+  // Has the next reads fail with EBADF.
+  void failReads();
+  // Stops the hub from reading the kernel's queue until /tmp/nsfw-test-release-inotify-hub-<pid> shows up.
+  void holdHub();
+#endif
+
+private:
+  friend class InotifyHub;
+
+  InotifySubscription();
+  bool subscribe();
+  void stopReading();
+  ssize_t take(char *buffer, size_t size);
+  void queue(int descriptor, const inotify_event &event, const char *name);
+  void queueOverflow();
+  void append(const inotify_event &event, const char *name);
+  size_t queuedSize() const { return mQueue.size() - mHead; }
+  void setReadable(bool readable);
+
+  static constexpr size_t NO_EVENT = SIZE_MAX;
+  // What the queue's storage keeps once it is read empty.
+  static constexpr size_t RETAINED_QUEUE_SIZE = 64 * 1024;
+
+  FileDescriptor mReady;
+  std::shared_ptr<InotifyHub> mHub;
+  InotifyDispatch::Subscriber mSubscriber = InotifyDispatch::NO_SUBSCRIBER;
+  // With the hub's lock: the events not read yet, as the kernel lays them out, from mHead on.
+  std::vector<char> mQueue;
+  size_t mHead = 0;
+  // Where the last event queued starts, NO_EVENT once it is read or when it can't be repeated.
+  size_t mLastEvent = NO_EVENT;
+  int mQueuedEvents = 0;
+  bool mOverflowQueued = false;
+  bool mReadable = false;
+#ifdef NSFW_TEST_SLOW_1
+  bool mFailingReads = false;
+  bool isFailingReads() const { return mFailingReads; }
+#else
+  bool isFailingReads() const { return false; }
+#endif
+};
+
+#endif

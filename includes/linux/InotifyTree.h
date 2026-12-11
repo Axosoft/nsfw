@@ -27,6 +27,7 @@
 #include "../PathFilter.h"
 #include "../WatchError.h"
 #include "CompactVector.h"
+#include "InotifyHub.h"
 #include "NodeTable.h"
 
 /**
@@ -47,7 +48,7 @@ class InotifyTree {
   using Directory = std::pair<dev_t, ino_t>;
 public:
   // errorRecorded: called once, by the thread that records the first error, outside the tree's locks.
-  InotifyTree(int inotifyInstance, std::string path, const std::vector<std::string> &excludedPaths,
+  InotifyTree(InotifySubscription &subscription, std::string path, const std::vector<std::string> &excludedPaths,
     std::shared_ptr<PathFilter> filter, std::function<void()> errorRecorded, LinkFound linkFound = nullptr);
 
   void addDirectory(int wd, std::string name, EmitCreatedEvent emitCreatedEvent = nullptr);
@@ -66,7 +67,7 @@ public:
   bool isReportedByScan(int wd, const std::string &name) const;
   void startRead(size_t bytesRead);
   uint64_t readPosition(size_t offset) const { return mBytesHandled + offset; }
-  // What the descriptor holds, in bytes; INT_MAX when that can't be told.
+  // What the subscription holds, in bytes.
   int getQueuedBytes();
   bool removeDroppedWatch(int wd);
   void removeDroppedWatches(int eventsRead);
@@ -367,7 +368,7 @@ private:
   WatchError mError;
   std::mutex mErrorMutex;
   std::function<void()> mErrorRecorded;
-  const int mInotifyInstance;
+  InotifySubscription &mSubscription;
   bool mStopping = false;
   NodeTable<InotifyNode, InotifyNode::ByWatchDescriptor> mInotifyNodeByWatchDescriptor;
   // Starting nodes reserve their identities before scanning and are visible only to the deduplication check.
@@ -401,8 +402,8 @@ private:
     uint64_t marker;
   };
   std::map<int, RemovedWatch> mRemovedWatches;
-  // From /proc, read once: what the queue holds, see roomInQueue().
-  int mMaxQueuedEvents;
+  // What the queue holds, see roomInQueue().
+  const int mMaxQueuedEvents;
   // Kept free in the queue for the events of other processes, when freeing watches.
   static constexpr int QUEUE_MARGIN = 1024;
   // Directories that couldn't be watched for lack of room (see InotifyNode::inotifyInit()), and ones a scan saw whose
@@ -439,7 +440,7 @@ private:
   // Only for nodes installed on a name collision: the last byte queued before registration.
   std::unordered_map<InotifyNode *, uint64_t> mReplacementQueuedThrough;
   uint64_t mBytesHandled = 0;
-  // mBytesHandled once the read being handled is: what FIONREAD counts from, see queuedThrough().
+  // mBytesHandled once the read being handled is: what getQueuedBytes() counts from, see queuedThrough().
   uint64_t mBytesTaken = 0;
   uint64_t mLastRemoval = 0;
   uint64_t mReadRemoval = 0;

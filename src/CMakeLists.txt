@@ -30,6 +30,7 @@ if (UNIX)
         set (NSFW_LIBRARY_SOURCES ${NSFW_LIBRARY_SOURCES}
             linux/InotifyDispatch.cpp
             linux/InotifyEventLoop.cpp
+            linux/InotifyHub.cpp
             linux/InotifyService.cpp
             linux/InotifyTree.cpp
         )

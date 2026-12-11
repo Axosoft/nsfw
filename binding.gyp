@@ -88,6 +88,7 @@
                 "sources": [
                     "src/linux/InotifyDispatch.cpp",
                     "src/linux/InotifyEventLoop.cpp",
+                    "src/linux/InotifyHub.cpp",
                     "src/linux/InotifyTree.cpp",
                     "src/linux/InotifyService.cpp"
                 ],

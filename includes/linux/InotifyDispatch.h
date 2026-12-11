@@ -26,8 +26,8 @@ public:
   static constexpr Subscriber NO_SUBSCRIBER = UINT32_MAX;
 
   // Linux gives each watch of an instance the descriptor after the last one it gave, so a subscriber that adds the
-  // kernel's watch of a directory never had a watch with that descriptor, and takes it as its own: its watch costs
-  // one entry. Elsewhere the kernel's descriptors may come back at once, so none is taken.
+  // kernel's watch of a directory never had a watch with that descriptor, and takes it as its own, which costs it
+  // the least. Elsewhere the kernel's descriptors may come back at once, so none is taken.
 #ifdef __linux__
   static constexpr int DEFAULT_FIRST_TRANSLATED = 1 << 30;
 #else
@@ -76,20 +76,62 @@ public:
   bool leave(Subscriber subscriber, size_t limit, std::vector<int> &unwatched);
 
 private:
-  // A subscriber's watch of a directory. 12 bytes: a watcher alone in its instance has one per directory.
-  struct Member {
+  // The watch of the subscriber that added the kernel's, under the kernel's descriptor.
+  struct Owner {
+    // The subscriber's number plus one, 0 where there is no watch.
+    uint32_t member : 20;
+    // The IN_ALL_EVENTS bits it asked for.
+    uint32_t events : 12;
+
+    bool is(Subscriber subscriber) const { return member == subscriber + 1; }
+    Subscriber subscriber() const { return member - 1; }
+  };
+  // The owners by kernel descriptor, each at its place in a page of consecutive descriptors. The kernel gives the
+  // watches of a tree scanned at once consecutive descriptors, which fill their pages: a watcher alone in its instance
+  // keeps little more than 4 bytes per directory here, and nothing else. A page goes with its last owner, so at worst,
+  // with one owner left per page, each takes what a page does.
+  class Owners {
+  public:
+    // Null when the descriptor has none.
+    Owner *find(int kernelDescriptor);
+    void insert(int kernelDescriptor, Subscriber subscriber, uint32_t events);
+    void erase(int kernelDescriptor);
+    // visit(kernelDescriptor, owner) for each one.
+    template <typename Visit>
+    void forEach(Visit visit) const {
+      for (const auto &page : mPages) {
+        for (int index = 0; index < PAGE_SIZE; ++index) {
+          if (page.second.owners[index].member != 0) {
+            visit(page.first * PAGE_SIZE + index, page.second.owners[index]);
+          }
+        }
+      }
+    }
+
+  private:
+    static constexpr int PAGE_SIZE = 64;
+    struct Page {
+      Owner owners[PAGE_SIZE] = {};
+      uint32_t used = 0;
+    };
+
+    // By the descriptor of their first place over PAGE_SIZE.
+    std::unordered_map<int, Page> mPages;
+  };
+  // The watch of a subscriber that found the kernel's added, under a descriptor of its own.
+  struct Joiner {
     int kernelDescriptor;
     int descriptor;
     uint32_t subscriber : 20;
-    // The IN_ALL_EVENTS bits it asked for.
     uint32_t events : 12;
 
     int key() const { return kernelDescriptor; }
   };
-  static constexpr Subscriber MAX_SUBSCRIBERS = 1 << 20;
-  static_assert(IN_ALL_EVENTS == 0xfff, "Member::events holds the IN_ALL_EVENTS bits");
+  // What Owner::member holds.
+  static constexpr Subscriber MAX_SUBSCRIBERS = (1 << 20) - 1;
+  static_assert(IN_ALL_EVENTS == 0xfff, "Owner::events and Joiner::events hold the IN_ALL_EVENTS bits");
 
-  // The kernel descriptor of a subscriber's watch, for the descriptors that aren't the kernel's.
+  // The kernel descriptor of a joiner's watch, by its own.
   struct Translation {
     int descriptor;
     int kernelDescriptor;
@@ -108,11 +150,13 @@ private:
 
   bool isTranslated(int descriptor) const { return descriptor >= mFirstTranslated; }
   int translate(State &state, int kernelDescriptor);
-  Member *findMember(int kernelDescriptor, Subscriber subscriber);
+  Joiner *findJoiner(int kernelDescriptor, Subscriber subscriber);
+  bool isWatched(int kernelDescriptor);
 
   const int mFirstTranslated;
   const int mLastDescriptor;
-  DescriptorTable<Member> mMembers;
+  Owners mOwners;
+  DescriptorTable<Joiner> mJoiners;
   // By subscriber, null where there is none.
   std::vector<std::unique_ptr<State>> mStates;
   size_t mSubscriberCount = 0;

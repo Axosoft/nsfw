@@ -119,6 +119,37 @@ describe('Inotify dispatch', { skip: !inotifyBackend }, function() {
     ]);
   });
 
+  it('keeps the watch a subscriber added to the kernel, wherever its descriptor falls', function() {
+    // Kept by descriptor, in pages of 64: both ends of two pages, some alone in theirs, and the last one taken.
+    const first = 2 ** 30;
+    const watches = [1, 63, 64, 127, 128, 100000, first - 1];
+    const removed = [63, 64, 100000];
+    const kept = watches.filter(watch => !removed.includes(watch));
+    const results = runWith(first, 2 ** 31 - 1, [...subscribers(2),
+      ...watches.map(watch => ['add', 0, watch, WATCH]),
+      ...watches.map(watch => ['add', 1, watch, WATCH]),
+      ...watches.map(watch => ['route', watch, IN_MODIFY]),
+      ...removed.map(watch => ['remove', 0, watch]),
+      ...removed.map(watch => ['remove', 0, watch]),
+      ...watches.map(watch => ['route', watch, IN_MODIFY]),
+      ['leave', 1, 100],
+      ['leave', 0, 100]
+    ]).slice(2);
+    const take = count => results.splice(0, count);
+    assert.deepStrictEqual(take(watches.length), watches);
+    assert.deepStrictEqual(take(watches.length), watches.map((_, index) => first + index));
+    assert.deepStrictEqual(take(watches.length), watches.map((watch, index) => [[0, watch], [1, first + index]]));
+    assert.deepStrictEqual(take(removed.length), removed.map(watch => ({ kernelDescriptor: watch, last: false })));
+    assert.deepStrictEqual(take(removed.length), removed.map(() => null));
+    assert.deepStrictEqual(take(watches.length), watches.map((watch, index) =>
+      [...(removed.includes(watch) ? [] : [[0, watch]]), [1, first + index]]));
+    const [other, owner] = results;
+    assert.deepStrictEqual({ ...other, unwatched: other.unwatched.sort((a, b) => a - b) },
+      { more: false, unwatched: removed });
+    assert.deepStrictEqual({ ...owner, unwatched: owner.unwatched.sort((a, b) => a - b) },
+      { more: false, unwatched: kept });
+  });
+
   it('never takes as its own a kernel descriptor among the ones it gives', function() {
     assert.deepStrictEqual(run(['subscribe'],
       ['add', 0, FIRST + 1, WATCH],

@@ -27,8 +27,7 @@ function platformWrapper(platform, files = {}, methods = {}) {
       if (name === 'fs') return { promises: {
         stat: async () => ({ dev: global.BigInt(1), ino: global.BigInt(1), isDirectory: () => true }), ...files
       } };
-      if (name === 'node-gyp-build') return { path: () => 'nsfw.node' };
-      if (name === 'nsfw.node') return Native;
+      if (name === './native-binding') return { loadDefaultBinding: () => Native, resolveBinding: async () => Native };
       throw new Error(`unexpected require('${name}')`);
     }
   });

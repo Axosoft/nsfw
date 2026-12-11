@@ -113,6 +113,7 @@ public:
 
   ~InotifyTree();
 private:
+  struct DirectoryDescriptor;
   class InotifyNode {
   public:
     InotifyNode(InotifyTree *tree, InotifyNode *parent, std::string name, Directory directory, bool throughSymlink);
@@ -151,8 +152,8 @@ private:
     int addWatch(int attributes, const std::string &fullPath);
     void handleWatchFailure(int error, const std::string &fullPath);
     ino_t getInodeNumber();
-    bool inotifyInit(const std::string &fullPath);
-    bool registrationMatchesPath(const std::string &fullPath);
+    bool inotifyInit(const std::string &fullPath, DirectoryDescriptor *opened);
+    bool registrationMatchesPath(const std::string &fullPath, DirectoryDescriptor *opened = nullptr);
     bool isAlive() const { return mAlive; }
     bool leadsToItself();
     bool leadsToItself(const std::string &fullPath);
@@ -163,7 +164,7 @@ private:
     void removeChildren();
     void takeChildAsName(InotifyNode *child, std::string name);
     bool scan(const std::string &fullPath, EmitCreatedEvent emitCreatedEvent, bool rescan = false,
-      bool reportEntries = false);
+      bool reportEntries = false, DirectoryDescriptor *opened = nullptr);
     bool takeFoundAgain(bool &fromExclusionUpdate);
     bool foundByExclusionUpdate() const;
     bool registrationChanged() const { return mRegistrationChanged; }
@@ -462,9 +463,14 @@ private:
       if (--tree->mCreating == 0) {
         tree->mPhysicalExclusionsLoaded = false;
         tree->settleFound();
+        tree->mListingBuffer.reset();
       }
     }
   };
+  // What getdents64 reads into, for every listing of an outermost creation, see readDirectory().
+  std::unique_ptr<char[]> mListingBuffer;
+  static constexpr size_t LISTING_BUFFER_SIZE = 32768;
+  char *listingBuffer();
   // Read by the delivery thread through isRootAlive() while the event loop thread clears it in removeDirectory().
   std::atomic<InotifyNode *> mRoot;
   // The nodes that missed a directory a rename still queued may have moved: one that went away while they scanned or

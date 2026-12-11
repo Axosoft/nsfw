@@ -2,10 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- On Alpine and other musl-based Linux systems, creating or moving a directory tree nested more than about 20 levels
+  deep into a watched directory no longer crashes the process. The watcher's thread now gets a stack of at least
+  8 MiB instead of musl's default of 128 KiB.
+
 ### Performance
 
-- Directory watchers share paths in the symbolic link index. On Linux, startup also needs fewer filesystem
-  lookups to resolve links whose parent path contains ordinary directories.
+- On Linux, directory watchers start faster on large trees, since each directory is looked up fewer times while it is
+  scanned.
+- Directory watchers share paths in the symbolic link index and store each link in less memory. On Linux, startup
+  also needs fewer filesystem lookups to resolve links whose parent path contains ordinary directories.
 - Queued file and directory events use less memory during bursts. Only rename events store a destination path.
 - Matching literal rules in `.gitignore` and `excludedPatterns` uses less CPU on case-sensitive filesystems.
 

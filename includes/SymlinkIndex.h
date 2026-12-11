@@ -5,9 +5,11 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -71,14 +73,41 @@ public:
     const std::string &toDirectory, const std::string &toName, std::vector<Derived> &derived);
 
 private:
+  // A string that is empty for most symlinks, in one pointer: null when empty, else its own NUL-terminated copy. Paths
+  // hold no NUL.
+  class CompactString {
+  public:
+    void assign(std::string_view value);
+    bool empty() const { return !mChars; }
+    std::string_view view() const { return mChars ? std::string_view(mChars.get()) : std::string_view(); }
+
+  private:
+    std::unique_ptr<char[]> mChars;
+  };
+  // The keys besides its target that a chain of symlinks goes through, owned by mThrough: one null-terminated array,
+  // filled in order, so a partly filled one still lists what it holds. Null for a link that leads directly to its
+  // target, as nearly all do.
+  class Dependencies {
+  public:
+    // Room for count keys, all null; none for 0.
+    void allocate(size_t count);
+    void set(size_t index, const std::string *key) { mKeys[index] = key; }
+    void clear() { mKeys.reset(); }
+    const std::string *const *begin() const { return mKeys.get(); }
+    const std::string *const *end() const;
+
+  private:
+    std::unique_ptr<const std::string *[]> mKeys;
+  };
+  // One per symlink, so what most of them leave empty takes a pointer only.
   struct Link {
     // As the native watchers spell it, unless its key spells it the same, see pathOf().
-    std::string path;
-    // Both refer to keys owned by mThrough. A direct link only uses targetKey.
+    CompactString path;
+    // Owned by mThrough.
     const std::string *targetKey = nullptr;
-    std::vector<const std::string *> dependencies;
+    Dependencies dependencies;
     // The followed target's spelling is stored separately only when it differs from its key.
-    std::string target;
+    CompactString target;
     // It leads to a path below the watched one that isn't a directory, which may not exist.
     bool followed = false;
     // Whether what it leads to was last reported there: what its events have told, which the disk may be ahead of.
@@ -114,7 +143,7 @@ private:
   std::string nativeJoin(const std::string &directory, const std::string &name) const;
   bool isExcludedKey(const std::string &key) const;
   bool isBelowKey(const std::string &key, const std::string &ancestor) const;
-  static const std::string &pathOf(const std::string &key, const Link &link);
+  static std::string_view pathOf(const std::string &key, const Link &link);
   bool reported(const Entry &entry) const;
   std::string addLink(const std::string &directory, const std::string &name);
   bool resolve(Links::iterator entry, bool &present);

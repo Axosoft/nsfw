@@ -4,6 +4,7 @@
 #include <sys/inotify.h>
 #include <sys/types.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -39,6 +40,7 @@ private:
   void work();
   void pump();
   void fail(int error);
+  void removeKernelWatch(int descriptor);
   // The instance, for a thread to wait for events on; -1 for none, which poll() skips.
   int kernelDescriptor();
 
@@ -61,9 +63,6 @@ private:
   InotifyDispatch mDispatch;
   // By their number in the dispatch, null where there is none.
   std::vector<InotifySubscription *> mSubscriptions;
-  // The subscription whose event loop waits on the instance, see InotifySubscription::instanceDescriptor(): while it
-  // is the only one, the thread leaves the instance to it.
-  InotifySubscription *mReader = nullptr;
   std::vector<InotifyDispatch::Delivery> mDeliveries;
   std::unique_ptr<char[]> mReadBuffer;
   bool mStopping = false;
@@ -71,7 +70,7 @@ private:
   bool mFailed = false;
   int mFailure = 0;
 #ifdef NSFW_TEST_SLOW_1
-  bool mHeld = false;
+  std::chrono::steady_clock::time_point mHeldUntil{};
 #endif
   bool isHeld();
 };
@@ -86,7 +85,7 @@ private:
 class InotifySubscription {
 public:
   // Null when it can't be had: no inotify instance, or no descriptor left.
-  static std::unique_ptr<InotifySubscription> create();
+  static std::unique_ptr<InotifySubscription> create(bool shared);
 
   InotifySubscription(const InotifySubscription &) = delete;
   InotifySubscription &operator=(const InotifySubscription &) = delete;
@@ -103,7 +102,7 @@ public:
   // Readable while read() has something to return, an error included.
   int readyDescriptor() const { return mReady.get(); }
   // What the event loop waits on besides readyDescriptor(), asked before each wait: the instance, while this is its
-  // only subscription, so read() is what takes the events from it; -1 for nothing, which poll() skips.
+  // first and only subscription. Once the hub has a reader thread, poll() skips this descriptor.
   int instanceDescriptor();
   // Waits for read() to have something to return, for at most timeout milliseconds: whether it has.
   bool waitReadable(int timeout);
@@ -121,7 +120,6 @@ private:
 
   InotifySubscription();
   bool subscribe();
-  void stopReading();
   ssize_t take(char *buffer, size_t size);
   void queue(int descriptor, const inotify_event &event, const char *name);
   void queueOverflow();

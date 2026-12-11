@@ -39,11 +39,11 @@ static void throwBeforeEventLoop(const std::string &path) {
 
 InotifyService::InotifyService(std::shared_ptr<EventQueue> queue, std::string path,
   const std::vector<std::string> &excludedPaths, std::shared_ptr<PathFilter> filter,
-  std::shared_ptr<SymlinkIndex> symlinks):
+  std::shared_ptr<SymlinkIndex> symlinks, bool sharedInotify):
   mQueue(queue),
   mFilter(filter),
   mSymlinks(std::move(symlinks)),
-  mSubscription(InotifySubscription::create()) {
+  mSubscription(InotifySubscription::create(sharedInotify)) {
   if (!mSubscription) {
     return;
   }

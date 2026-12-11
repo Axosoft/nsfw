@@ -116,12 +116,8 @@ int InotifyHub::kernelDescriptor() {
 void InotifyHub::work() {
   std::unique_lock<std::mutex> lock(mMutex);
   while (!mStopping && !mFailed) {
-    // Left alone, a subscription takes the instance back once its event loop waits on it: mWake tells when that is
-    // no longer so.
-    const bool left = mDispatch.subscribers() == 1 && mReader != nullptr;
-    pollfd inputs[] = { { left ? -1 : kernelDescriptor(), POLLIN, 0 }, { mWake.get(), POLLIN, 0 } };
-    // Held by a spec, it looks again shortly instead.
-    const int timeout = !left && inputs[0].fd == -1 ? 50 : -1;
+    pollfd inputs[] = { { kernelDescriptor(), POLLIN, 0 }, { mWake.get(), POLLIN, 0 } };
+    const int timeout = inputs[0].fd == -1 ? 50 : -1;
     lock.unlock();
     const int ready = poll(inputs, 2, timeout);
     const int error = errno;
@@ -196,11 +192,12 @@ void InotifyHub::fail(int error) {
 // Whether a spec holds the hub, see InotifySubscription::holdHub(): until its release file shows up.
 bool InotifyHub::isHeld() {
 #ifdef NSFW_TEST_SLOW_1
-  struct stat file;
-  if (mHeld && stat(testPath("release-inotify-hub").c_str(), &file) == 0) {
-    mHeld = false;
+  if (mHeldUntil == std::chrono::steady_clock::time_point{}) return false;
+  if (std::chrono::steady_clock::now() < mHeldUntil && access(testPath("release-inotify-hub").c_str(), F_OK) != 0) {
+    return true;
   }
-  return mHeld;
+  mHeldUntil = {};
+  return false;
 #else
   return false;
 #endif
@@ -209,20 +206,33 @@ bool InotifyHub::isHeld() {
 InotifySubscription::InotifySubscription():
   mReady(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
 
-std::unique_ptr<InotifySubscription> InotifySubscription::create() {
+std::unique_ptr<InotifySubscription> InotifySubscription::create(bool shared) {
   std::unique_ptr<InotifySubscription> subscription(new InotifySubscription());
-  if (!subscription->mReady.isOpen()) {
-    return nullptr;
+  if (!subscription->mReady.isOpen()) return nullptr;
+
+  // Worker threads load the same addon. The registry owns no instance, so stop() on the last subscription closes it.
+  static std::mutex registryMutex;
+  static std::weak_ptr<InotifyHub> sharedHub;
+  std::unique_lock<std::mutex> registryLock(registryMutex, std::defer_lock);
+  if (shared) {
+    registryLock.lock();
+    subscription->mHub = sharedHub.lock();
+    if (subscription->mHub) {
+      std::lock_guard<std::mutex> lock(subscription->mHub->mMutex);
+      if (!subscription->mHub->mStopping && !subscription->mHub->mFailed) {
+        return subscription->subscribe() ? std::move(subscription) : nullptr;
+      }
+    }
   }
   subscription->mHub = InotifyHub::create();
-  if (!subscription->mHub || !subscription->subscribe()) {
-    return nullptr;
-  }
+  if (!subscription->mHub || !subscription->subscribe()) return nullptr;
+  if (shared) sharedHub = subscription->mHub;
   return subscription;
 }
 
+// With the hub's lock held or before publishing a new hub.
 bool InotifySubscription::subscribe() {
-  std::lock_guard<std::mutex> lock(mHub->mMutex);
+  if (mHub->mDispatch.subscribers() != 0 && !mHub->startThread()) return false;
   const InotifyDispatch::Subscriber subscriber = mHub->mDispatch.subscribe();
   if (subscriber == InotifyDispatch::NO_SUBSCRIBER) {
     return false;
@@ -232,48 +242,52 @@ bool InotifySubscription::subscribe() {
     mHub->mSubscriptions.resize(subscriber + 1, nullptr);
   }
   mHub->mSubscriptions[subscriber] = this;
-  setReadable(mHub->mFailed);
-  if (mHub->mDispatch.subscribers() == 1) {
-    return true;
-  }
-  // The event loop of the first one no longer has the instance to itself.
-  if (!mHub->startThread()) {
-    return false;
-  }
-  signalEvent(mHub->mWake.get());
   return true;
 }
 
-InotifySubscription::~InotifySubscription() {
-  if (!mHub || mSubscriber == InotifyDispatch::NO_SUBSCRIBER) {
-    return;
+void InotifyHub::removeKernelWatch(int descriptor) {
+  // The kernel may already have removed it. Only a successful removal queues an acknowledgement of our own.
+  if (inotify_rm_watch(mKernel.get(), descriptor) == 0) {
+    mDispatch.removalQueued(descriptor);
   }
-  // The hub is this subscription's alone, and goes with it: closing the instance releases its watches at once.
-  std::lock_guard<std::mutex> lock(mHub->mMutex);
-  if (mSubscriber < mHub->mSubscriptions.size()) {
-    mHub->mSubscriptions[mSubscriber] = nullptr;
-  }
-  stopReading();
 }
 
-// With the hub's lock held: the hub's thread reads the instance again, if it left it to this subscription.
-void InotifySubscription::stopReading() {
-  if (mHub->mReader == this) {
-    mHub->mReader = nullptr;
-    signalEvent(mHub->mWake.get());
+InotifySubscription::~InotifySubscription() {
+  if (!mHub || mSubscriber == InotifyDispatch::NO_SUBSCRIBER) return;
+  std::unique_lock<std::mutex> lock(mHub->mMutex);
+  if (mSubscriber < mHub->mSubscriptions.size()) mHub->mSubscriptions[mSubscriber] = nullptr;
+  if (mHub->mDispatch.subscribers() == 1) {
+    // close() releases the whole tree in one operation. An overlapping start() acquires a fresh instance.
+    mHub->mStopping = true;
+    return;
+  }
+  try {
+    std::vector<int> unwatched;
+    // Leave room for filesystem changes as well as the IN_IGNORED from these removals. Pump between batches so
+    // stopping a large watcher doesn't itself overflow the kernel queue for the watchers that stay.
+    const size_t batch = std::clamp(mHub->mMaxQueuedEvents / 4, 1, 128);
+    bool more;
+    do {
+      mHub->pump();
+      if (mHub->mFailed) return;
+      unwatched.clear();
+      more = mHub->mDispatch.leave(mSubscriber, batch, unwatched);
+      for (int descriptor : unwatched) mHub->removeKernelWatch(descriptor);
+      if (more) {
+        lock.unlock();
+        lock.lock();
+      }
+    } while (more);
+    mHub->mDispatch.unsubscribe(mSubscriber);
+  } catch (const std::exception &) {
+    mHub->fail(ENOMEM);
   }
 }
 
 int InotifySubscription::instanceDescriptor() {
   CancellationGuard uncancelled;
   std::lock_guard<std::mutex> lock(mHub->mMutex);
-  const int descriptor = mHub->mDispatch.subscribers() == 1 ? mHub->kernelDescriptor() : -1;
-  if (descriptor != -1) {
-    mHub->mReader = this;
-  } else {
-    stopReading();
-  }
-  return descriptor;
+  return mHub->mThread.joinable() ? -1 : mHub->kernelDescriptor();
 }
 
 int InotifySubscription::addWatch(const char *path, uint32_t mask) {
@@ -282,16 +296,26 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask) {
   {
     CancellationGuard uncancelled;
     std::lock_guard<std::mutex> lock(mHub->mMutex);
-    // What a watch of the directory queued so far for other subscriptions isn't for one added now. With no other
-    // subscription, all that is queued is this one's, as in an instance of its own.
-    if (mHub->mDispatch.subscribers() > 1) {
-      mHub->pump();
+    // Drain old registrations before the new member can receive anything from them.
+    mHub->pump();
+    if (mHub->mFailed) {
+      errno = mHub->mFailure ? mHub->mFailure : EIO;
+      return -1;
     }
     const int kernelDescriptor = inotify_add_watch(mHub->mKernel.get(), path, mask | InotifyHub::WATCH_FLAGS);
     if (kernelDescriptor == -1) {
       error = errno;
     } else {
-      descriptor = mHub->mDispatch.add(mSubscriber, kernelDescriptor, mask);
+      try {
+        descriptor = mHub->mDispatch.add(mSubscriber, kernelDescriptor, mask);
+        if (descriptor == -1) {
+          if (!mHub->mDispatch.isWatched(kernelDescriptor)) mHub->removeKernelWatch(kernelDescriptor);
+          error = ENOSPC;
+        }
+      } catch (const std::exception &) {
+        mHub->fail(ENOMEM);
+        error = ENOMEM;
+      }
     }
   }
   if (descriptor == -1) {
@@ -308,15 +332,17 @@ int InotifySubscription::removeWatch(int descriptor) {
     // First what the kernel queued for the watch so far, which goes ahead of its IN_IGNORED: the kernel's own, if it
     // removed the watch already, or the one queued here.
     mHub->pump();
+    if (mHub->mFailed) { errno = EIO; return -1; }
     const InotifyDispatch::Removal removal = mHub->mDispatch.remove(mSubscriber, descriptor);
     removed = removal.kernelDescriptor != -1;
     if (removed) {
       inotify_event ignored = {};
       ignored.mask = IN_IGNORED;
-      queue(descriptor, ignored, "");
-      // Not removed when the kernel did it first: the IN_IGNORED it queued then isn't one to wait for.
-      if (removal.last && inotify_rm_watch(mHub->mKernel.get(), removal.kernelDescriptor) == 0) {
-        mHub->mDispatch.removalQueued(removal.kernelDescriptor);
+      try {
+        queue(descriptor, ignored, "");
+        if (removal.last) mHub->removeKernelWatch(removal.kernelDescriptor);
+      } catch (const std::exception &) {
+        mHub->fail(ENOMEM);
       }
     }
   }
@@ -501,7 +527,7 @@ void InotifySubscription::failReads() {
 
 void InotifySubscription::holdHub() {
   std::lock_guard<std::mutex> lock(mHub->mMutex);
-  mHub->mHeld = true;
+  mHub->mHeldUntil = std::chrono::steady_clock::now() + std::chrono::minutes(1);
   signalEvent(mHub->mWake.get());
   // Tells the spec that nothing is read from now on.
   int held = open(testPath("inotify-hub-held").c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);

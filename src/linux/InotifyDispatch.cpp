@@ -66,6 +66,7 @@ bool InotifyDispatch::isWatched(int kernelDescriptor) {
 
 // The next descriptor of its own that the subscriber doesn't hold.
 int InotifyDispatch::translate(State &state, int kernelDescriptor) {
+  if (state.translations.size() >= static_cast<size_t>(mLastDescriptor - mFirstTranslated) + 1) return -1;
   int descriptor = state.lastTranslated;
   do {
     descriptor = descriptor == mLastDescriptor ? mFirstTranslated : descriptor + 1;
@@ -95,6 +96,7 @@ int InotifyDispatch::add(Subscriber subscriber, int kernelDescriptor, uint32_t m
     mOwners.insert(kernelDescriptor, subscriber, events);
   } else {
     descriptor = translate(state, kernelDescriptor);
+    if (descriptor == -1) return -1;
     mJoiners.insert({ kernelDescriptor, descriptor, subscriber, events });
   }
   ++state.watches;

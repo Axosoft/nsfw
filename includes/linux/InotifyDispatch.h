@@ -49,6 +49,8 @@ public:
   // one it has if it watches the directory already. The masks it asks for add up, as with IN_MASK_ADD.
   int add(Subscriber subscriber, int kernelDescriptor, uint32_t mask);
 
+  bool isWatched(int kernelDescriptor);
+
   struct Removal {
     // -1: the subscriber has no watch with that descriptor.
     int kernelDescriptor;
@@ -151,7 +153,6 @@ private:
   bool isTranslated(int descriptor) const { return descriptor >= mFirstTranslated; }
   int translate(State &state, int kernelDescriptor);
   Joiner *findJoiner(int kernelDescriptor, Subscriber subscriber);
-  bool isWatched(int kernelDescriptor);
 
   const int mFirstTranslated;
   const int mLastDescriptor;

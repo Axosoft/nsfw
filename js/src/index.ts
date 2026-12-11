@@ -393,7 +393,8 @@ async function createFileWatcher(NSFW: NativeBinding, watchedFile: string, repor
     excludedPatterns: ['/*', '!' + pattern, pattern + '/*'],
     respectGitignore: false,
     followFileSymlinks: false,
-    recursive: false
+    recursive: false,
+    sharedInotify: process.env.NSFW_LINUX_SHARED_INOTIFY !== '0'
   });
 
   const cancelDirectoryCheck = (current: Session): void => {
@@ -655,6 +656,7 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
         respectGitignore,
         ...(gitignoreConfig === undefined ? {} : { gitignoreConfig }),
         followFileSymlinks,
+        sharedInotify: process.env.NSFW_LINUX_SHARED_INOTIFY !== '0',
         maxQueuedEvents,
         coalesceEvents
       });

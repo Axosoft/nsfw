@@ -468,6 +468,13 @@ NSFW::NSFW(const Napi::CallbackInfo &info):
       mRecursive = maybeRecursive.As<Napi::Boolean>().Value();
     }
 
+    // Internal diagnostic switch, set by the JS wrapper at watcher creation.
+    const Napi::Value sharedInotify = options.Get("sharedInotify");
+    if (!sharedInotify.IsUndefined()) {
+      if (!sharedInotify.IsBoolean()) throw Napi::TypeError::New(env, "options.sharedInotify must be a boolean.");
+      mSharedInotify = sharedInotify.As<Napi::Boolean>().Value();
+    }
+
     // maxQueuedEvents
     Napi::Value maybeMaxQueuedEvents = options["maxQueuedEvents"];
     if (!maybeMaxQueuedEvents.IsUndefined()) {
@@ -640,7 +647,7 @@ void NSFW::StartWorker::Execute() {
     mNSFW->mQueue->resetOverflow();
     std::unique_ptr<NativeInterface> nativeInterface(
       new NativeInterface(mNSFW->mPath, excludedPaths, filterOptions, mNSFW->mRecursive, mNSFW->mFollowFileSymlinks,
-        mNSFW->mQueue)
+        mNSFW->mQueue, mNSFW->mSharedInotify)
     );
     if (!nativeInterface->isWatching()) {
       mStatus = COULD_NOT_START;

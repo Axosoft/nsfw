@@ -11,6 +11,7 @@ export interface NativeBinding {
     options: Required<Omit<nsfw.Options, OptionalNativeOptions>> & {
       gitignoreConfig?: nsfw.GitignoreConfig;
       recursive?: boolean;
+      sharedInotify?: boolean;
       maxQueuedEvents?: number;
       coalesceEvents?: boolean;
       errorCallback: (error: unknown, details?: nsfw.WatchErrorDetails) => void;

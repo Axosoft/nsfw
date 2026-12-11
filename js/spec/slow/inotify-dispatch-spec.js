@@ -119,6 +119,13 @@ describe('Inotify dispatch', { skip: !inotifyBackend }, function() {
     ]);
   });
 
+  it('reports exhaustion of translated descriptors and can reuse a released one', function() {
+    assert.deepStrictEqual(runWith(10, 11, [
+      ['subscribe'], ['add', 0, 100, WATCH], ['add', 0, 101, WATCH], ['add', 0, 102, WATCH],
+      ['remove', 0, 10], ['add', 0, 102, WATCH], ['route', 102, IN_MODIFY]
+    ]), [0, 10, 11, -1, { kernelDescriptor: 100, last: true }, 10, [[0, 10]]]);
+  });
+
   it('keeps the watch a subscriber added to the kernel, wherever its descriptor falls', function() {
     // Kept by descriptor, in pages of 64: both ends of two pages, some alone in theirs, and the last one taken.
     const first = 2 ** 30;

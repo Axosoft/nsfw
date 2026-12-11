@@ -503,7 +503,9 @@ bool InotifyTree::recordFilterScanFailure(int error, const std::string &path) {
 // How many more events the queue takes, less a margin for other processes' events (a quarter of the queue at most, for
 // a small one): the queued bytes over the smallest event size count the queued ones at most.
 int InotifyTree::roomInQueue(size_t queuedBytes, int limit) {
-  const int capacity = limit - std::min(QUEUE_MARGIN, limit / 4);
+  if (queuedBytes == InotifySubscription::UNKNOWN_QUEUE_SIZE) return 0;
+  // A required removal at a measured limit of zero must still attempt its marker and signal events-lost.
+  const int capacity = std::max(1, limit - std::min(QUEUE_MARGIN, limit / 4));
   const size_t events = queuedBytes / sizeof(struct inotify_event);
   return events < static_cast<size_t>(capacity) ? capacity - static_cast<int>(events) : 0;
 }
@@ -914,7 +916,9 @@ void InotifyTree::retryChangedEntry() {
   if (mReadRemoval <= first.afterRemoval && (!first.afterBytes || mBytesHandled < first.afterBytes)) {
     const size_t queued = getQueuedBytes();
     if (queued != 0) {
-      if (!first.afterBytes) first.afterBytes = mBytesHandled + queued;
+      if (!first.afterBytes && queued != InotifySubscription::UNKNOWN_QUEUE_SIZE) {
+        first.afterBytes = mBytesHandled + queued;
+      }
       return;
     }
   }
@@ -1063,10 +1067,12 @@ void InotifyTree::startRead(size_t bytesRead) {
   mBytesTaken = mBytesHandled + bytesRead;
 }
 
-// Position just after the current read and everything still queued, or zero when already handled.
+// Position just after the current read and everything still queued, or zero when unknown or already handled.
 // A filter scan between a read and its handling can miss that read, shortening the prefix.
 uint64_t InotifyTree::queuedThrough() {
-  uint64_t until = mBytesTaken + getQueuedBytes();
+  const size_t queued = getQueuedBytes();
+  if (queued == InotifySubscription::UNKNOWN_QUEUE_SIZE) return 0;
+  const uint64_t until = mBytesTaken + queued;
   return until <= mBytesHandled ? 0 : until;
 }
 

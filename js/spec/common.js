@@ -51,7 +51,11 @@ exports.countInotifyWatches = () => exports.readDescriptors(fd => fs.readFileSyn
 // Slow overflow fixtures have one minute to fill the host's queue.
 exports.maxQueuedEventsOrSkip = test => {
   const limit = Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events', 'utf8'));
-  assert.ok(Number.isInteger(limit) && limit > 0, 'Expected a positive inotify queue limit');
+  assert.ok(Number.isInteger(limit) && limit >= 0, 'Expected a nonnegative inotify queue limit');
+  if (limit === 0) {
+    test.skip('The kernel queue cannot retain events for this workload');
+    return 0;
+  }
   if (limit <= 50000) return limit;
   test.skip('Host queue exceeds the size of the test workload');
   return 0;

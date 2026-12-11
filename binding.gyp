@@ -122,8 +122,8 @@
             }],
             ["OS=='freebsd'", {
                 "variables": {
-                    # Check the target compiler's headers and libc, including its sysroot when cross-compiling.
-                    "has_system_inotify": "<!(printf '%s\\n' '#include <sys/inotify.h>' 'int main(void) { return inotify_init1(0); }' | ${CC_target:-${CC:-cc}} $CPPFLAGS $CFLAGS -x c - -o /dev/null $LDFLAGS >/dev/null 2>&1 && echo 1 || echo 0)"
+                    # Only FreeBSD libc provides inotify_add_watch_at. Probe the addon's C++ target and sysroot.
+                    "has_system_inotify": "<!(printf '%s\\n' '#include <sys/inotify.h>' 'int main() { return inotify_add_watch_at(-1, -1, \".\", 0); }' | ${CXX_target:-${CXX:-c++}} $CPPFLAGS $CXXFLAGS -x c++ - -o /dev/null $LDFLAGS >/dev/null 2>&1 && echo 1 || echo 0)"
                 },
                 "conditions": [
                     ["has_system_inotify==0", {

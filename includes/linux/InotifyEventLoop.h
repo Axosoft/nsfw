@@ -50,6 +50,8 @@ public:
 
 private:
   static const int BUFFER_SIZE = InotifyTree::READ_SIZE;
+  // How much of a readable private socket to drain when its byte count is unavailable.
+  static constexpr size_t UNKNOWN_QUEUE_DRAIN_SIZE = 128 * BUFFER_SIZE;
   // How long a move out of a watched directory whose other half didn't come in the same read waits for it, see work().
   static const int RENAME_PAIRING_TIMEOUT_MS = 10;
   struct InotifyRenameEvent {

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,13 +47,22 @@ private:
   bool startThread();
   void work();
   struct RegistrationBoundary {
-    int descriptor;
-    bool invalidated = false;
+    InotifyDispatch::Subscriber subscriber;
+    int kernelDescriptor;
+    uint32_t mask;
+    std::optional<int> registered = std::nullopt;
+    bool recheck = false;
+    // This member's records since a prospective join first received one. Descriptor zero marks those
+    // belonging only to the join. The finite kernel prefix bounds the temporary storage.
+    std::vector<char> pending = {};
   };
+  void saveRegistrationEvent(RegistrationBoundary &boundary, int descriptor, const inotify_event &event, const char *name);
+  void finishRegistrationEvents(RegistrationBoundary &boundary, int descriptor);
   // A normal reader takes one batch. A membership change or exact byte-position query also takes the finite
-  // prefix that was ready on entry, before changing which subscriptions own those events.
-  void pump(bool snapshot = true, RegistrationBoundary *boundary = nullptr);
-  ssize_t readBatch(RegistrationBoundary *boundary);
+  // prefix that was ready on entry, before changing which subscriptions own those events. False if a read failed
+  // or the snapshot could not establish the end of that prefix.
+  bool pump(bool snapshot = true, RegistrationBoundary *boundary = nullptr);
+  ssize_t readBatch(RegistrationBoundary *boundary, size_t *eventsRead = nullptr);
   void fail(int error);
   int queueLimit() const;
   void removeKernelWatch(int descriptor);
@@ -115,7 +125,9 @@ public:
   int addWatch(const char *path, uint32_t mask, WatchError &streamError);
   // Like inotify_rm_watch(): 0, or -1 with errno set to EINVAL for a watch that is gone.
   int removeWatch(int descriptor);
-  // What the queue holds, in bytes, once it has everything the kernel queued so far.
+  // What the queue holds, in bytes, once it has everything the kernel queued so far. A private libinotify
+  // socket can be readable without exposing its byte count.
+  static constexpr size_t UNKNOWN_QUEUE_SIZE = SIZE_MAX;
   bool queuedBytes(size_t &bytes, WatchError &error);
   static std::string readError(int error);
   // Like read() on a non-blocking inotify descriptor: whole events, or -1 with errno set, EAGAIN when none is queued.
@@ -132,6 +144,7 @@ public:
 #ifdef NSFW_TEST_SLOW_1
   // Has the next reads fail with EBADF.
   void failReads();
+  void failNextQueueAllocation();
   // Stops the reader until the fixture creates its release file or one minute passes.
   void holdHub(const std::string &directory);
   void failHubRead(int error);
@@ -144,9 +157,10 @@ private:
   bool subscribe();
   ssize_t take(char *buffer, size_t size);
   void queue(int descriptor, const inotify_event &event, const char *name);
-  void queueOverflow();
-  void append(const inotify_event &event, const char *name);
-  size_t queuedSize() const { return mQueue.size() - mHead; }
+  void loseEvents();
+  bool append(const inotify_event &event, const char *name);
+  size_t bufferedSize() const { return mQueue.size() - mHead; }
+  size_t queuedSize() const { return bufferedSize() + (mPendingOverflow ? sizeof(inotify_event) : 0); }
   void setReadable(bool readable);
 
   static constexpr size_t NO_EVENT = SIZE_MAX;
@@ -163,9 +177,12 @@ private:
   size_t mLastEvent = NO_EVENT;
   size_t mQueuedEvents = 0;
   bool mOverflowQueued = false;
+  // A terminal marker after the buffered records, even if growing mQueue failed.
+  bool mPendingOverflow = false;
   bool mReadable = false;
 #ifdef NSFW_TEST_SLOW_1
   bool mFailingReads = false;
+  bool mFailNextQueueAllocation = false;
   bool isFailingReads() const { return mFailingReads; }
 #else
   bool isFailingReads() const { return false; }

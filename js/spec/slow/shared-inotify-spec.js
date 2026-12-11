@@ -33,8 +33,8 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     await Promise.allSettled(watches.splice(0).map(watch => watch.stop()));
   });
 
-  function createAndRemove(count) {
-    const file = path.join(watchedPath, 'transient');
+  function createAndRemove(count, directory = watchedPath, name = 'transient') {
+    const file = path.join(directory, name);
     for (let i = 0; i < count; ++i) {
       fs.closeSync(fs.openSync(file, 'w'));
       fs.unlinkSync(file);
@@ -71,7 +71,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     const limit = maxQueuedEventsOrSkip(t);
     if (!limit) return;
     const peer = await start(watchedPath);
-    const disjoint = path.join(outsidePath, 'nsfw-test-pause-before-add');
+    const disjoint = path.join(outsidePath, 'nsfw-test-pause-after-drain');
     await mkdirp(disjoint);
     const starting = start(disjoint);
     const release = path.join(disjoint, 'release');
@@ -88,6 +88,86 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     assert.deepEqual(late.errors, []);
   });
 
+  it('delivers transient files from the first watch installed on a disjoint root', async function() {
+    const peer = await start(watchedPath);
+    const disjoint = path.join(outsidePath, 'nsfw-test-pause-after-add');
+    await mkdirp(disjoint);
+    const starting = start(disjoint);
+    const transient = path.join(disjoint, 'transient');
+    try {
+      await waitUntil(() => fs.existsSync(path.join(disjoint, 'waiting')), { message: 'No installed watch' });
+      fs.writeFileSync(transient, '', { flag: 'wx' });
+      fs.unlinkSync(transient);
+    } finally {
+      fs.writeFileSync(path.join(disjoint, 'release'), '', { flag: 'wx' });
+    }
+    const late = await starting;
+    await barrier(late.events, disjoint);
+    assert.deepEqual(late.events.filter(event => event.file === 'transient').map(event => event.action),
+      [nsfw.actions.CREATED, nsfw.actions.DELETED]);
+    assert.ok(!peer.events.some(event => event.file === 'transient'));
+    assert.deepEqual([...peer.errors, ...late.errors], []);
+  });
+
+  it('keeps events before a join with the peer that already watches the directory', async function() {
+    const shared = path.join(watchedPath, 'nsfw-test-pause-before-add');
+    await mkdirp(shared);
+    const waiting = path.join(shared, 'waiting');
+    fs.writeFileSync(waiting, '', { flag: 'wx' });
+    const peer = await start(watchedPath);
+    fs.unlinkSync(waiting);
+    const joining = start(shared);
+    try {
+      await waitUntil(() => fs.existsSync(waiting), { message: 'No pending join' });
+      const file = path.join(shared, 'before-join');
+      fs.writeFileSync(file, '', { flag: 'wx' });
+      fs.unlinkSync(file);
+    } finally {
+      fs.writeFileSync(path.join(shared, 'release'), '', { flag: 'wx' });
+    }
+    const late = await joining;
+    await Promise.all([peer, late].map(({ events }) => barrier(events, shared)));
+    assert.deepEqual(peer.events.filter(event => event.file === 'before-join').map(event => event.action),
+      [nsfw.actions.CREATED, nsfw.actions.DELETED]);
+    assert.ok(!late.events.some(event => event.file === 'before-join'));
+    assert.deepEqual([...peer.errors, ...late.errors], []);
+  });
+
+  it('preserves transient files and cross-directory moves when a running parent joins a child watch', async function() {
+    const branch = path.join(watchedPath, 'branch');
+    await mkdirp(branch);
+    const child = await start(branch);
+    const parent = await start(watchedPath);
+    const directory = path.join(branch, 'nsfw-test-pause-after-join');
+    await untilLoopWaits('nsfw-test-hold-event-loop', 'nsfw-test-release-event-loop');
+    try {
+      await mkdirp(directory);
+      await barrier(child.events, directory);
+      touch('nsfw-test-release-event-loop');
+      await waitUntil(() => fs.existsSync(path.join(directory, 'waiting')), { message: 'No installed parent watch' });
+      const file = path.join(directory, 'transient');
+      fs.writeFileSync(file, '', { flag: 'wx' });
+      fs.unlinkSync(file);
+      const source = path.join(directory, 'source');
+      fs.writeFileSync(source, '', { flag: 'wx' });
+      fs.renameSync(source, path.join(watchedPath, 'destination'));
+    } finally {
+      touch('nsfw-test-release-event-loop');
+      if (fs.existsSync(directory)) fs.writeFileSync(path.join(directory, 'release'), '', { flag: 'wx' });
+    }
+    await Promise.all([barrier(parent.events, watchedPath), barrier(child.events, directory)]);
+    for (const { events } of [parent, child]) {
+      assert.deepEqual(events.filter(event => event.file === 'transient').map(event => event.action),
+        [nsfw.actions.CREATED, nsfw.actions.DELETED]);
+    }
+    const move = parent.events.filter(event => event.file === 'source' || event.oldFile === 'source');
+    assert.deepEqual(move.map(event => event.action), [nsfw.actions.CREATED, nsfw.actions.RENAMED]);
+    assert.equal(move[1].directory, directory);
+    assert.equal(move[1].newDirectory, watchedPath);
+    assert.equal(move[1].newFile, 'destination');
+    assert.deepEqual([...child.errors, ...parent.errors], []);
+  });
+
   it('rejects a reload when a neighbouring subscription discovers a terminal hub read error', async function() {
     const quiet = await start(watchedPath, { respectGitignore: true });
     const peer = await start(outsidePath);
@@ -102,6 +182,57 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     await waitUntil(() => quiet.errors.length > 0);
     assert.deepEqual(quiet.errors, peer.errors);
   });
+
+  async function registerWithoutByteCount(t, exceedBudget) {
+    const pairs = exceedBudget ? 200 : 32;
+    const name = 'x'.repeat(240); // Each kernel read spans only part of the burst.
+    const kernelLimit = Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events', 'utf8'));
+    if (kernelLimit < pairs * 4 + 8) {
+      t.skip('Kernel queue is too small to hold both test bursts');
+      return;
+    }
+    const cwd = process.cwd();
+    const directories = [watchedPath, path.join(outsidePath, 'peer')];
+    const joining = path.join(outsidePath, 'nsfw-test-pause-after-add');
+    await mkdirp(directories[1]);
+    await mkdirp(joining);
+    fs.writeFileSync(path.join(outsidePath, 'nsfw-test-deny-fionread'), '');
+    // The larger burst stays below each member's limit but fills the shared stream beyond one queue's budget.
+    fs.writeFileSync(path.join(outsidePath, 'nsfw-test-inotify-limit'), '512');
+    process.chdir(outsidePath);
+    try {
+      const peers = [];
+      for (const directory of directories) peers.push(await start(directory));
+      const before = countInotifyWatches();
+      const starting = start(joining);
+      try {
+        await waitUntil(() => fs.existsSync(path.join(joining, 'waiting')), { message: 'No pending registration' });
+        assert.equal(countInotifyWatches(), before + 1);
+        for (const directory of directories) createAndRemove(pairs, directory, name);
+      } finally {
+        fs.writeFileSync(path.join(joining, 'release'), '', { flag: 'wx' });
+      }
+      if (exceedBudget) {
+        await assert.rejects(starting, /unable to start watching/);
+        assert.equal(countInotifyWatches(), before);
+      } else {
+        const late = await starting;
+        await barrier(late.events, joining);
+        assert.deepEqual(late.errors, []);
+      }
+      for (const [index, peer] of peers.entries()) {
+        await barrier(peer.events, directories[index]);
+        assert.equal(peer.events.filter(event => event.file === name).length, pairs * 2);
+        assert.deepEqual(peer.errors, []);
+      }
+    } finally {
+      process.chdir(cwd);
+    }
+  }
+  it('drains a finite backlog for a new registration when FIONREAD is denied',
+    t => registerWithoutByteCount(t, false));
+  it('preserves current watchers when a registration cannot establish a bounded snapshot without FIONREAD',
+    t => registerWithoutByteCount(t, true));
 
   async function overflowStalledSubscription(t, failPeer, limit = maxQueuedEventsOrSkip(t)) {
     if (!limit) return;
@@ -140,7 +271,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     t => overflowStalledSubscription(t, false));
   it('bounds a stalled subscription at 16,384 events when the kernel limit is unreadable', async function(t) {
     const cwd = process.cwd();
-    fs.writeFileSync(path.join(outsidePath, 'nsfw-test-hide-inotify-limit'), '');
+    fs.symlinkSync('absent-inotify-sysctl', path.join(outsidePath, 'nsfw-test-inotify-limit'));
     try {
       process.chdir(outsidePath);
       await overflowStalledSubscription(t, false, 16384);
@@ -148,8 +279,42 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       process.chdir(cwd);
     }
   });
+  it('settles a quiet filter change when a measured zero limit cannot retain its removal marker', async function() {
+    const cwd = process.cwd();
+    fs.writeFileSync(path.join(outsidePath, 'nsfw-test-inotify-limit'), '0');
+    const child = path.join(watchedPath, 'nested');
+    await mkdirp(child);
+    try {
+      process.chdir(outsidePath);
+      const { watch, errors } = await start(watchedPath);
+      const update = Promise.allSettled([(async () => {
+        await watch.updateExcludedPaths([watchedPath]);
+        await watch.updateExcludedPaths([]);
+      })()]);
+      await waitUntil(() => errors.length > 0, { message: 'No terminal event at zero queue capacity' });
+      assert.equal(errors[0][1], 'events-lost');
+      await update;
+    } finally {
+      process.chdir(cwd);
+    }
+  });
   it('reports a queued overflow and releases the watches when a peer later sees a read failure',
     t => overflowStalledSubscription(t, true));
+
+  it('keeps delivering to an overlapping watcher if its peer cannot allocate a queued event', async function() {
+    const branch = path.join(watchedPath, 'branch');
+    await mkdirp(branch);
+    const parent = await start(watchedPath);
+    const nested = await start(branch);
+    const trigger = 'nsfw-test-fail-queue-allocation';
+    fs.closeSync(fs.openSync(path.join(watchedPath, trigger), 'wx'));
+    await waitForEvent(parent.events, e => e.file === trigger && e.action === nsfw.actions.CREATED);
+    await barrier(nested.events, branch);
+    await waitUntil(() => parent.errors.length > 0);
+    assert.deepEqual(parent.errors, [['Inotify event queue overflowed, events were lost', 'events-lost']]);
+    await barrier(nested.events, branch);
+    assert.deepEqual(nested.errors, []);
+  });
 
   it('merges consecutive identical writes across kernel reads while a subscription is stalled', async function() {
     touch('busy');

@@ -341,6 +341,12 @@ bool InotifyEventLoop::settleExpiredRename(char *buffer) {
     endRun(error);
     return false;
   }
+  if (pending == InotifySubscription::UNKNOWN_QUEUE_SIZE) {
+    // The private socket is readable. As in the poll loop, let its next batch pair the move.
+    const ssize_t size = readEvents(buffer);
+    if (size != 0) return size > 0;
+    pending = 0;
+  }
   for (size_t taken = 0; taken < pending && mRename.isStarted && mRename.position == original;) {
     const ssize_t size = readEvents(buffer);
     if (size < 0) return false;
@@ -365,13 +371,14 @@ bool InotifyEventLoop::drain() {
     return false;
   }
   char buffer[BUFFER_SIZE];
-  // Only what is queued now: changes can keep coming for as long as this reads.
+  // Only what is queued now, or a bounded part of a private socket whose size is unknown.
   size_t bound;
   WatchError snapshotError;
   if (!mSubscription.queuedBytes(bound, snapshotError)) {
     endRun(snapshotError);
     return false;
   }
+  if (bound == InotifySubscription::UNKNOWN_QUEUE_SIZE) bound = UNKNOWN_QUEUE_DRAIN_SIZE;
   for (size_t taken = 0; taken < bound;) {
     ssize_t bytesRead = readEvents(buffer);
     if (bytesRead < 0) return false;
@@ -513,6 +520,8 @@ void InotifyEventLoop::runTestHook(const inotify_event *event) {
   } else if (name == "nsfw-test-hold-inotify-hub") {
     std::string directory;
     if (mInotifyService->mTree->getPath(directory, event->wd)) mSubscription.holdHub(directory);
+  } else if (name == "nsfw-test-fail-queue-allocation") {
+    mSubscription.failNextQueueAllocation();
   } else if (name == "nsfw-test-fail-hub-read") {
     mSubscription.failHubRead(EIO);
   } else if (name == "nsfw-test-fail-hub-allocation") {

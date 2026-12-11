@@ -53,6 +53,7 @@ public:
   int add(Subscriber subscriber, int kernelDescriptor, uint32_t mask);
 
   bool isWatched(int kernelDescriptor);
+  bool removalPending(int kernelDescriptor) const { return mPendingIgnored.count(kernelDescriptor) != 0; }
 
   struct Removal {
     // -1: the subscriber has no watch with that descriptor.

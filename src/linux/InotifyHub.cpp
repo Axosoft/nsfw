@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <new>
 #include <string>
 #include <system_error>
 
@@ -56,7 +57,8 @@ int readMaxQueuedEvents() {
 #else
   const char *limitFile = "/proc/sys/fs/inotify/max_queued_events";
 #ifdef NSFW_TEST_SLOW_1
-  if (access("nsfw-test-hide-inotify-limit", F_OK) == 0) limitFile = "";
+  struct stat fixture;
+  if (lstat("nsfw-test-inotify-limit", &fixture) == 0) limitFile = "nsfw-test-inotify-limit";
 #endif
   FILE *file = fopen(limitFile, "r");
   if (file != NULL) {
@@ -97,12 +99,28 @@ void clearEvent(int descriptor) {
   } while (taken == -1 && errno == EINTR);
 }
 
+int pendingBytes(int descriptor) {
 #ifdef NSFW_TEST_SLOW_1
-// Pauses the first add on this fixture between its kernel-prefix read and the syscall. A peer can overflow the
-// instance before the new subscription has any watch.
-void pauseTestRegistration(const char *path) {
+  if (access("nsfw-test-deny-fionread", F_OK) == 0) {
+    errno = EPERM;
+    return -1;
+  }
+#endif
+  int pending = -1;
+  int result;
+  do {
+    result = ioctl(descriptor, FIONREAD, &pending);
+  } while (result == -1 && errno == EINTR);
+  if (result == 0 && pending >= 0) return pending;
+  if (result != -1) errno = EOVERFLOW;
+  return -1;
+}
+
+#ifdef NSFW_TEST_SLOW_1
+// Pauses one registration on either side of the syscall while the hub lock keeps other readers out.
+void pauseTestRegistration(const char *path, const char *fixture) {
   const char *name = std::strrchr(path, '/');
-  if (!name || std::strcmp(name + 1, "nsfw-test-pause-before-add") != 0) return;
+  if (!name || std::strcmp(name + 1, fixture) != 0) return;
   const std::string directory(path);
   FileDescriptor waiting(open((directory + "/waiting").c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
   if (!waiting.isOpen()) return;
@@ -185,7 +203,7 @@ void InotifyHub::work() {
 }
 
 // A single nonblocking read under the hub lock. libinotify uses a stream socket, so a read may end inside a record.
-ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary) {
+ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary, size_t *eventsRead) {
   char *buffer = mReadBuffer.get();
   ssize_t received;
   do {
@@ -202,6 +220,7 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary) {
 #endif
   const size_t size = mPartialBytes + received;
   size_t position = 0;
+  size_t events = 0;
   while (size - position >= sizeof(inotify_event)) {
     inotify_event event;
     std::memcpy(&event, buffer + position, sizeof(event));
@@ -211,55 +230,124 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary) {
     }
     const size_t length = sizeof(event) + event.len;
     if (length > size - position) break;
-    if (boundary && ((event.mask & IN_Q_OVERFLOW) || (event.wd == boundary->descriptor && (event.mask & IN_IGNORED)))) {
-      boundary->invalidated = true;
-    }
     const char *name = buffer + position + sizeof(event);
     if constexpr (PRIVATE_LIBINOTIFY) {
       // libinotify already applied its queue policy before writing to the socket.
       auto *subscription = mSubscriptions.front();
-      if (!subscription->mOverflowQueued) {
-        subscription->append(event, name);
+      if (!subscription->mOverflowQueued && subscription->append(event, name)) {
         subscription->mOverflowQueued = (event.mask & IN_Q_OVERFLOW) != 0;
       }
     } else {
+      bool forJoin = false;
+      if (boundary) {
+        if (event.mask & IN_Q_OVERFLOW) {
+          if (!boundary->registered) {
+            boundary->recheck = true;
+            if (!boundary->pending.empty()) {
+              // The join saw events before this loss. The overflow may also have hidden the old watch's end.
+              finishRegistrationEvents(*boundary, -1);
+              mSubscriptions[boundary->subscriber]->loseEvents();
+            }
+          }
+        } else if (event.wd == boundary->kernelDescriptor && !mDispatch.removalPending(event.wd)) {
+          if (event.mask & IN_IGNORED) {
+            finishRegistrationEvents(*boundary, -1);
+            boundary->recheck = true;
+          } else if (!boundary->registered) {
+            boundary->recheck = false;
+            if (mDispatch.isWatched(event.wd)) {
+              // The syscall can return an old descriptor after the kernel reused it. Keep this member's
+              // events in order until the prefix tells whether the existing generation ended.
+              forJoin = (event.mask & (boundary->mask & IN_ALL_EVENTS)) || (event.mask & IN_UNMOUNT);
+            } else {
+              // Only this add could have installed the watch that generated this record.
+              boundary->registered = mDispatch.add(boundary->subscriber, event.wd, boundary->mask);
+            }
+          }
+        }
+      }
       mDeliveries.clear();
       mDispatch.route(event.wd, event.mask, mDeliveries);
+      int existing = 0;
       for (const auto &delivery : mDeliveries) {
         auto *subscription = mSubscriptions[delivery.subscriber];
-        if (subscription) subscription->queue(delivery.descriptor, event, name);
+        if (boundary && delivery.subscriber == boundary->subscriber) existing = delivery.descriptor;
+        else if (subscription) subscription->queue(delivery.descriptor, event, name);
+      }
+      if (existing || forJoin) {
+        if (existing && boundary->pending.empty()) mSubscriptions[boundary->subscriber]->queue(existing, event, name);
+        else saveRegistrationEvent(*boundary, existing, event, name);
       }
     }
     position += length;
+    ++events;
   }
   mPartialBytes = size - position;
   if (mPartialBytes) std::memmove(buffer, buffer + position, mPartialBytes);
+  if (eventsRead) *eventsRead = events;
   return received;
 }
 
-void InotifyHub::pump(bool snapshot, RegistrationBoundary *boundary) {
-  if (mFailed || isHeld()) return;
+void InotifyHub::saveRegistrationEvent(RegistrationBoundary &boundary, int descriptor, const inotify_event &event,
+  const char *name) {
+  auto *subscription = mSubscriptions[boundary.subscriber];
+  if (subscription->mOverflowQueued) return;
+  const auto offset = boundary.pending.size();
+  try {
+    boundary.pending.resize(offset + sizeof(event) + event.len);
+  } catch (const std::exception &) {
+    finishRegistrationEvents(boundary, -1);
+    subscription->loseEvents();
+    return;
+  }
+  inotify_event stored = event;
+  stored.wd = descriptor;
+  std::memcpy(boundary.pending.data() + offset, &stored, sizeof(stored));
+  std::memcpy(boundary.pending.data() + offset + sizeof(stored), name, stored.len);
+}
+
+void InotifyHub::finishRegistrationEvents(RegistrationBoundary &boundary, int descriptor) {
+  auto *subscription = mSubscriptions[boundary.subscriber];
+  size_t offset = 0;
+  while (offset < boundary.pending.size()) {
+    inotify_event event;
+    std::memcpy(&event, boundary.pending.data() + offset, sizeof(event));
+    const int destination = event.wd == 0 ? descriptor : event.wd;
+    if (event.wd != 0 || descriptor != -1) {
+      subscription->queue(destination, event, boundary.pending.data() + offset + sizeof(event));
+    }
+    offset += sizeof(event) + event.len;
+  }
+  boundary.pending.clear();
+}
+
+bool InotifyHub::pump(bool snapshot, RegistrationBoundary *boundary) {
+  if (mFailed || isHeld()) return !mFailed;
   try {
     // The usual case is an empty instance. Ask its size only after the first successful read.
-    if (readBatch(boundary) == 0 || !snapshot) return;
-    int pending = 0;
-    int result;
-    do {
-      result = ioctl(mKernel.get(), FIONREAD, &pending);
-    } while (result == -1 && errno == EINTR);
-    if (result == 0 && pending >= 0) {
+    if (readBatch(boundary) == 0 || !snapshot) return !mFailed;
+    int pending = pendingBytes(mKernel.get());
+    if (pending >= 0) {
       while (pending > 0) {
         const auto taken = readBatch(boundary);
         if (!taken) break;
         pending -= static_cast<int>(taken);
       }
-    } else {
-      // Both native inotify implementations and the libinotify socket implement FIONREAD.
-      // A broken byte-count query cannot establish an ordered stream boundary.
-      fail(result == -1 ? errno : EOVERFLOW);
+      return !mFailed;
     }
+
+    // A sandbox can deny FIONREAD on a readable instance. A finite queue (including its overflow marker)
+    // drains to EAGAIN. Keep a producer from holding the lock indefinitely if it refills the queue as we read.
+    const size_t budget = static_cast<size_t>(mQueueLimit) + 1;
+    for (size_t taken = 0; taken < budget;) {
+      size_t events = 0;
+      if (!readBatch(boundary, &events)) return !mFailed;
+      taken += events;
+    }
+    return readBatch(boundary) == 0 && !mFailed;
   } catch (const std::exception &) {
     fail(ENOMEM);
+    return false;
   }
 }
 
@@ -383,6 +471,7 @@ InotifySubscription::~InotifySubscription() {
     bool more;
     do {
       if (mHub->mStopping) return;
+      // A departing member needs no exact boundary for its own events. Still drain the prefix for its peers.
       mHub->pump();
       if (mHub->mFailed) return;
       unwatched.clear();
@@ -411,41 +500,62 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask, WatchError &s
   int error = 0;
   {
     CancellationGuard uncancelled;
-    std::unique_lock<std::mutex> lock(mHub->mMutex);
+    std::lock_guard<std::mutex> lock(mHub->mMutex);
     if constexpr (PRIVATE_LIBINOTIFY) {
       if (!mHub->mFailed) return inotify_add_watch(mHub->mKernel.get(), path, mask);
     }
-    for (;;) {
-      mHub->pump();
-      if (mHub->mFailed) break;
 #ifdef NSFW_TEST_SLOW_1
-      pauseTestRegistration(path);
+    pauseTestRegistration(path, "nsfw-test-pause-before-add");
+#endif
+    bool exact = mHub->pump();
+    if (!exact && !mHub->mFailed) loseEvents();
+    int previous = -1;
+    while (exact) {
+#ifdef NSFW_TEST_SLOW_1
+      pauseTestRegistration(path, "nsfw-test-pause-after-drain");
 #endif
       const int kernelDescriptor = inotify_add_watch(mHub->mKernel.get(), path,
         mask | InotifyHub::WATCH_FLAGS);
-      if (kernelDescriptor == -1) {
-        error = errno;
-        break;
+      if (kernelDescriptor == -1) error = errno;
+      if (previous != -1 && previous != kernelDescriptor && !mHub->mDispatch.isWatched(previous)) {
+        mHub->removeKernelWatch(previous);
       }
-      if (mHub->mDispatch.isWatched(kernelDescriptor) ||
+      if (kernelDescriptor == -1 || mHub->mFailed) break;
+#ifdef NSFW_TEST_SLOW_1
+      pauseTestRegistration(path, "nsfw-test-pause-after-add");
+      if (mHub->mDispatch.isWatched(kernelDescriptor)) pauseTestRegistration(path, "nsfw-test-pause-after-join");
+#endif
+      InotifyHub::RegistrationBoundary boundary{mSubscriber, kernelDescriptor, mask};
+      if (previous != -1 || mHub->mDispatch.isWatched(kernelDescriptor) ||
           (mHub->mDispatch.subscribers() > 1 && !mHub->mDispatch.hasWatches(mSubscriber))) {
-        // Account for an old generation's IN_IGNORED or a global overflow before publishing a join. Even a
-        // first watch on a disjoint directory can overlap a peer's overflow during the syscall.
-        InotifyHub::RegistrationBoundary boundary{kernelDescriptor};
-        mHub->pump(true, &boundary);
-        if (mHub->mFailed) break;
-        if (boundary.invalidated) {
-          // Revalidate at the path. Loss could have hidden removal of the watch that add_watch returned.
-          if (!mHub->mDispatch.isWatched(kernelDescriptor)) {
-            mHub->removeKernelWatch(kernelDescriptor);
-          }
-          lock.unlock();
-          lock.lock();
+        // A stable join starts at the pre-syscall drain. Ignore the previous generation if the kernel
+        // recycled its descriptor during the syscall. A fresh generation starts at its first record.
+        exact = mHub->pump(true, &boundary);
+        if (mHub->mFailed) {
+          mHub->finishRegistrationEvents(boundary, -1);
+          break;
+        }
+        if (exact && boundary.recheck && !boundary.registered && previous == -1) {
+          // An overflow may have hidden the watch's removal. Confirm it at the path while it can still
+          // queue events. Removing a live watch or draining before this syscall would lose that interval.
+          previous = kernelDescriptor;
           continue;
+        }
+        // A second ambiguous end may belong to the registration we just confirmed.
+        if (boundary.recheck && previous != -1) exact = false;
+        if (!exact) {
+          mHub->finishRegistrationEvents(boundary, -1);
+          loseEvents();
+          if (boundary.registered && *boundary.registered != -1) {
+            mHub->mDispatch.remove(mSubscriber, *boundary.registered);
+          }
+          if (!mHub->mDispatch.isWatched(kernelDescriptor)) mHub->removeKernelWatch(kernelDescriptor);
+          break;
         }
       }
       try {
-        descriptor = mHub->mDispatch.add(mSubscriber, kernelDescriptor, mask);
+        descriptor = boundary.registered ? *boundary.registered :
+          mHub->mDispatch.add(mSubscriber, kernelDescriptor, mask);
         if (descriptor == -1) {
           if (!mHub->mDispatch.isWatched(kernelDescriptor)) mHub->removeKernelWatch(kernelDescriptor);
           error = ENOSPC;
@@ -453,9 +563,10 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask, WatchError &s
       } catch (const std::exception &) {
         mHub->fail(ENOMEM);
       }
+      mHub->finishRegistrationEvents(boundary, descriptor);
       break;
     }
-    if (descriptor == -1 && mHub->mFailed) {
+    if (descriptor == -1 && (mHub->mFailed || !exact)) {
       // Processing a directory creation ahead of an overflow can get here after a peer failed the instance.
       // Preserve the subscription's first terminal cause even if its event loop hasn't reached the marker yet.
       streamError = mOverflowQueued ? INOTIFY_QUEUE_OVERFLOW : WatchError{readError(mHub->mFailure)};
@@ -476,8 +587,11 @@ int InotifySubscription::removeWatch(int descriptor) {
     if constexpr (PRIVATE_LIBINOTIFY) return inotify_rm_watch(mHub->mKernel.get(), descriptor);
     // First what the kernel queued for the watch so far, which goes ahead of its IN_IGNORED: the kernel's own, if it
     // removed the watch already, or the one queued here.
-    mHub->pump();
-    if (mHub->mFailed) { errno = EIO; return -1; }
+    if (!mHub->pump()) {
+      if (!mHub->mFailed) loseEvents();
+      errno = EIO;
+      return -1;
+    }
     const InotifyDispatch::Removal removal = mHub->mDispatch.remove(mSubscriber, descriptor);
     removed = removal.kernelDescriptor != -1;
     if (removed) {
@@ -509,8 +623,31 @@ std::string InotifySubscription::readError(int error) {
 bool InotifySubscription::queuedBytes(size_t &bytes, WatchError &error) {
   CancellationGuard uncancelled;
   std::lock_guard<std::mutex> lock(mHub->mMutex);
-  mHub->pump();
-  bytes = queuedSize();
+  if constexpr (PRIVATE_LIBINOTIFY) {
+    // Leave the backlog on the private socket. A scan can ask many times before the event loop reads again.
+    bytes = queuedSize();
+    if (!mHub->mFailed && !isFailingReads() && !mOverflowQueued) {
+      bytes += mHub->mPartialBytes;
+      const int pending = pendingBytes(mHub->mKernel.get());
+      if (pending >= 0) {
+        bytes += static_cast<size_t>(pending);
+      } else {
+        pollfd input = { mHub->mKernel.get(), POLLIN, 0 };
+        int ready;
+        do {
+          ready = poll(&input, 1, 0);
+        } while (ready == -1 && errno == EINTR);
+        if (ready == -1) mHub->fail(errno);
+        else if (input.revents & POLLNVAL) mHub->fail(EBADF);
+        else if (input.revents & POLLIN) bytes = UNKNOWN_QUEUE_SIZE;
+        else if (input.revents & POLLERR) mHub->fail(EIO);
+        else if (input.revents & POLLHUP) mHub->fail(0);
+      }
+    }
+  } else {
+    if (!mOverflowQueued && !mHub->pump() && !mHub->mFailed) loseEvents();
+    bytes = queuedSize();
+  }
   if (mHub->mFailed && mOverflowQueued && !isFailingReads()) {
     if (bytes != 0) return true;
     error = INOTIFY_QUEUE_OVERFLOW;
@@ -552,8 +689,18 @@ ssize_t InotifySubscription::read(char *buffer, size_t size) {
 
 // Moves the whole events that fit in size bytes out of the queue: their size, -1 if the first one doesn't fit.
 ssize_t InotifySubscription::take(char *buffer, size_t size) {
+  if (!bufferedSize() && mPendingOverflow) {
+    inotify_event marker = {};
+    if (size < sizeof(marker)) return -1;
+    marker.wd = -1;
+    marker.mask = IN_Q_OVERFLOW;
+    std::memcpy(buffer, &marker, sizeof(marker));
+    mPendingOverflow = false;
+    setReadable(mHub->mFailed || isFailingReads());
+    return sizeof(marker);
+  }
   size_t taken = 0;
-  while (taken < queuedSize()) {
+  while (taken < bufferedSize()) {
     inotify_event event;
     std::memcpy(&event, mQueue.data() + mHead + taken, sizeof(event));
     const size_t eventSize = sizeof(event) + event.len;
@@ -568,7 +715,7 @@ ssize_t InotifySubscription::take(char *buffer, size_t size) {
   }
   std::memcpy(buffer, mQueue.data() + mHead, taken);
   mHead += taken;
-  if (queuedSize() == 0) {
+  if (bufferedSize() == 0) {
     // A burst may have grown it far beyond what it holds between reads.
     if (mQueue.capacity() > RETAINED_QUEUE_SIZE) {
       std::vector<char>().swap(mQueue);
@@ -577,8 +724,8 @@ ssize_t InotifySubscription::take(char *buffer, size_t size) {
     }
     mHead = 0;
     mLastEvent = NO_EVENT;
-    setReadable(mHub->mFailed || isFailingReads());
-  } else if (mHead >= queuedSize()) {
+    setReadable(mPendingOverflow || mHub->mFailed || isFailingReads());
+  } else if (mHead >= bufferedSize()) {
     // What was read is at least half of the storage: the rest moves to its start, so a queue that is never read
     // empty doesn't keep growing.
     mQueue.erase(mQueue.begin(), mQueue.begin() + mHead);
@@ -597,7 +744,7 @@ bool InotifySubscription::waitReadable(int timeout) {
     int kernelDescriptor;
     {
       std::lock_guard<std::mutex> lock(mHub->mMutex);
-      mHub->pump(false);
+      if (!mReadable) mHub->pump(false);
       if (mReadable) {
         return true;
       }
@@ -624,11 +771,11 @@ bool InotifySubscription::waitReadable(int timeout) {
 void InotifySubscription::queue(int descriptor, const inotify_event &kernelEvent, const char *name) {
   if (mOverflowQueued) return;  // This subscription's run ends at that record.
   if (kernelEvent.mask & IN_Q_OVERFLOW) {
-    queueOverflow();
+    loseEvents();
     return;
   }
   if (mQueuedEvents >= static_cast<size_t>(mHub->mQueueLimit)) {
-    queueOverflow();
+    loseEvents();
     return;
   }
   inotify_event event = kernelEvent;
@@ -642,30 +789,39 @@ void InotifySubscription::queue(int descriptor, const inotify_event &kernelEvent
       return;
     }
   }
-  append(event, name);
+  if (!append(event, name)) return;
   // Nothing repeats the end of a watch.
   mLastEvent = event.mask & IN_IGNORED ? NO_EVENT : mQueue.size() - sizeof(event) - event.len;
 }
 
-void InotifySubscription::queueOverflow() {
-  if (mOverflowQueued) {
-    return;
-  }
-  inotify_event overflow = {};
-  overflow.wd = -1;
-  overflow.mask = IN_Q_OVERFLOW;
-  append(overflow, "");
+void InotifySubscription::loseEvents() {
+  if (mOverflowQueued) return;
   mOverflowQueued = true;
+  mPendingOverflow = true;
   mLastEvent = NO_EVENT;
+  setReadable(true);
 }
 
-void InotifySubscription::append(const inotify_event &event, const char *name) {
+bool InotifySubscription::append(const inotify_event &event, const char *name) {
   const size_t start = mQueue.size();
-  mQueue.resize(start + sizeof(event) + event.len);
+  try {
+#ifdef NSFW_TEST_SLOW_1
+    if (mFailNextQueueAllocation) {
+      mFailNextQueueAllocation = false;
+      throw std::bad_alloc();
+    }
+#endif
+    mQueue.resize(start + sizeof(event) + event.len);
+  } catch (const std::exception &) {
+    // This subscriber missed its record. Deliver its error without allocating or interrupting its peers.
+    loseEvents();
+    return false;
+  }
   std::memcpy(mQueue.data() + start, &event, sizeof(event));
   std::memcpy(mQueue.data() + start + sizeof(event), name, event.len);
   ++mQueuedEvents;
   setReadable(true);
+  return true;
 }
 
 void InotifySubscription::setReadable(bool readable) {
@@ -685,6 +841,11 @@ void InotifySubscription::failReads() {
   std::lock_guard<std::mutex> lock(mHub->mMutex);
   mFailingReads = true;
   setReadable(true);
+}
+
+void InotifySubscription::failNextQueueAllocation() {
+  std::lock_guard<std::mutex> lock(mHub->mMutex);
+  mFailNextQueueAllocation = true;
 }
 
 void InotifySubscription::failHubRead(int error) {

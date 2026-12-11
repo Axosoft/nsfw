@@ -140,13 +140,14 @@ async function watch(expected, projectDir, watchDir) {
     return withTimeout(seen, `no ${description} event within ${timeoutMS}ms`);
   }
 
+  const nativeFreeBSD = process.platform === 'freebsd' && expected === 'prebuilt';
+  if (nativeFreeBSD) delete process.env.NSFW_LINUX_SHARED_INOTIFY;
   const watcher = await nsfw(watchDir, events => onEvent(events), { debounceMS: 100 });
   // The packed FreeBSD addon uses libc inotify. procstat identifies native instances for this process.
   const countNativeInstances = () => {
     const report = cp.execFileSync('/usr/bin/procstat', ['--libxo=json', 'files', String(process.pid)]);
     return JSON.parse(report).procstat.files[process.pid].files.filter(file => file.fd_type === 'inotify').length;
   };
-  const nativeFreeBSD = process.platform === 'freebsd' && expected === 'prebuilt';
   const initialInstances = nativeFreeBSD ? countNativeInstances() : 0;
   await watcher.start();
   try {

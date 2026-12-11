@@ -42,13 +42,6 @@ std::unique_lock<std::mutex> InotifyEventLoop::lockEventHandling() {
   return std::unique_lock<std::mutex>(mMutex);
 }
 
-static std::string readErrorMessage(ssize_t bytesRead, int errorNumber) {
-  if (bytesRead == 0) {
-    return "Inotify read failed: unexpected end of file";
-  }
-  return "Inotify read failed: " + std::generic_category().message(errorNumber);
-}
-
 void InotifyEventLoop::wakeForEntryRetry() {
   if (!mInotifyService->mTree->needsEntryRetry()) return;
   wake();
@@ -87,7 +80,7 @@ ssize_t InotifyEventLoop::readBuffer(char *buffer, WatchError &error) {
     return 0;
   }
   if (bytesRead <= 0) {
-    error = {readErrorMessage(bytesRead, errno)};
+    error = {InotifySubscription::readError(bytesRead == 0 ? 0 : errno)};
     return -1;
   }
   return bytesRead;
@@ -360,8 +353,13 @@ bool InotifyEventLoop::drain() {
   }
   char buffer[BUFFER_SIZE];
   // Only what is queued now: changes can keep coming for as long as this reads.
-  const int64_t bound = mInotifyService->mTree->getQueuedBytes();
-  for (int64_t taken = 0; taken < bound;) {
+  size_t bound;
+  WatchError snapshotError;
+  if (!mSubscription.queuedBytes(bound, snapshotError)) {
+    endRun(snapshotError);
+    return false;
+  }
+  for (size_t taken = 0; taken < bound;) {
     ssize_t bytesRead = readEvents(buffer);
     if (bytesRead < 0) return false;
     if (bytesRead == 0) break;
@@ -437,7 +435,7 @@ void InotifyEventLoop::work() {
     int ready = poll(inputs, 3, timeout);
     if (ready == -1 && errno == EINTR) continue;
     if (ready == -1) {
-      error = {readErrorMessage(-1, errno)};
+      error = {InotifySubscription::readError(errno)};
       // So a drain doesn't read past the end of the run, see drain().
       auto lock = lockEventHandling();
       mEnded = true;
@@ -500,7 +498,10 @@ void InotifyEventLoop::runTestHook(const inotify_event *event) {
   } else if (name == "nsfw-test-fail-read") {
     mSubscription.failReads();
   } else if (name == "nsfw-test-hold-inotify-hub") {
-    mSubscription.holdHub();
+    std::string directory;
+    if (mInotifyService->mTree->getPath(directory, event->wd)) mSubscription.holdHub(directory);
+  } else if (name == "nsfw-test-fail-hub-read") {
+    mSubscription.failHubRead();
   }
 }
 

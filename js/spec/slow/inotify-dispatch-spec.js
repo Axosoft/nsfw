@@ -36,6 +36,11 @@ describe('Inotify dispatch', { skip: !inotifyBackend }, function() {
     assert.deepStrictEqual(run(['subscribe'], ['subscribe'], ['subscribers']), [0, 1, 2]);
   });
 
+  it('rejects invalid replay bounds and expired subscriber IDs', function() {
+    assert.throws(() => runWith(2, 1, []), /Invalid inotify replay argument/);
+    assert.throws(() => run(['subscribe'], ['unsubscribe', 0], ['add', 0, 7, WATCH]), /Unknown inotify replay/);
+  });
+
   it('gives the subscriber that adds a kernel watch its descriptor, and the next ones one of their own', function() {
     assert.deepStrictEqual(run(...subscribers(3),
       ['add', 0, 7, WATCH],
@@ -168,6 +173,13 @@ describe('Inotify dispatch', { skip: !inotifyBackend }, function() {
     ).slice(1), [FIRST, FIRST + 1, [[0, FIRST]], [[0, FIRST + 1]], { kernelDescriptor: FIRST + 1, last: true }, []]);
   });
 
+  it('translates signed FreeBSD kernel descriptors into positive subscription descriptors', function() {
+    assert.deepStrictEqual(runWith(1, 1000, [
+      ['subscribe'], ['subscribe'], ['add', 0, -2147483648, WATCH], ['add', 1, -2147483648, ROOT_WATCH],
+      ['route', -2147483648, IN_MOVE_SELF], ['remove', 0, 1], ['route', -2147483648, IN_IGNORED]
+    ]), [0, 1, 1, 1, [[1, 1]], { kernelDescriptor: -2147483648, last: false }, [[1, 1]]]);
+  });
+
   it('refuses to remove a watch the subscriber does not hold', function() {
     assert.deepStrictEqual(run(...subscribers(2),
       ['add', 0, 7, WATCH],
@@ -296,7 +308,7 @@ describe('Inotify dispatch', { skip: !inotifyBackend }, function() {
     ).slice(9);
     assert.deepStrictEqual(results.slice(0, 5), [{ more: true, unwatched: [] }, [], [[1, FIRST]], [[1, -1]], []]);
     const batches = results.slice(5, 8);
-    assert.deepStrictEqual(batches.map(batch => batch.more), [true, true, false]);
+    assert.deepStrictEqual(batches.map(batch => batch.more), [true, false, false]);
     // The other subscriber keeps the kernel's watches of the directories it watches too.
     assert.deepStrictEqual(batches.flatMap(batch => batch.unwatched).sort(), [1, 5]);
     assert.deepStrictEqual(results.slice(8), [null, 1, [[1, FIRST + 1]]]);

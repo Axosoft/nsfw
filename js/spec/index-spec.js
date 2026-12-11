@@ -6262,8 +6262,16 @@ describe('Node Sentinel File Watcher', function() {
         await fsp.writeFile(path.join(nested, '.gitignore'), 'sub/\n');
         const gitignore = path.join(inPath, '.gitignore');
 
-        await withWatchers(inPath, [], async ({ actual, barrier, excluded }) => {
-          await exerciseExcludedFile(path.join(nested, 'sub', 'first.file'), excluded);
+        // A second watcher on this tree would keep nested's kernel watch alive after the filter changes.
+        const actual = recordEvents();
+        const barrier = markerBarrier(inPath, actual);
+        const watch = await nsfw(inPath, actual.callback, { debounceMS, respectGitignore: true });
+        try {
+          await watch.start();
+          const ignored = path.join(nested, 'sub', 'first.file');
+          await fsp.writeFile(ignored, 'Excluded');
+          await barrier();
+          assert.deepStrictEqual(actual.events.filter(event => matches(event, ignored)), []);
           const watchesBefore = isLinux ? countInotifyWatches() : 0;
           await actual.observe(gitignore, CHANGED, () => fsp.writeFile(gitignore, 'nested/\n'));
           await barrier();
@@ -6275,7 +6283,9 @@ describe('Node Sentinel File Watcher', function() {
           await actual.observe(gitignore, CHANGED, () => fsp.writeFile(gitignore, ''));
           await barrier();
           await eventuallyReported(actual, path.join(nested, 'sub'));
-        }, inPath, { respectGitignore: true });
+        } finally {
+          await watch.stop();
+        }
       });
 
       it('does not report the removal of a directory a pattern for directories excludes', async function() {

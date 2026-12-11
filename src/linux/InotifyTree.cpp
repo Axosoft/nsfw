@@ -420,7 +420,10 @@ InotifyTree::InotifyNode *InotifyTree::findMovedNode(int wd, const std::string &
 
 // How many bytes of events are waiting to be read, with everything the kernel queued so far among them.
 size_t InotifyTree::getQueuedBytes() {
-  return mSubscription.queuedBytes();
+  size_t bytes;
+  WatchError error;
+  if (!mSubscription.queuedBytes(bytes, error)) setError(error);
+  return bytes;
 }
 
 // Removes the kernel watches of the directories dropped from the tree. Each removal queues an IN_IGNORED event, and

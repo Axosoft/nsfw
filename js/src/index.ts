@@ -218,7 +218,7 @@ const unchanged = (before: Stats | undefined, after: Stats): boolean => before !
 async function createFileWatcher(NSFW: NativeBinding, watchedFile: string, reportedPath: string,
   eventCallback: EventCallback, errorCallback: nsfw.Options['errorCallback'], debounceMS: number,
   excludedPaths: string[], isExcluded: (value: string) => boolean,
-  excludedPatterns: string[]): Promise<Implementation> {
+  excludedPatterns: string[], sharedInotify: boolean): Promise<Implementation> {
   // Writes through a symlink notify the directory of the file it leads to. Elsewhere canonical paths are real already.
   let target = watchedFile;
   if (isWin32) {
@@ -394,7 +394,7 @@ async function createFileWatcher(NSFW: NativeBinding, watchedFile: string, repor
     respectGitignore: false,
     followFileSymlinks: false,
     recursive: false,
-    sharedInotify: process.env.NSFW_LINUX_SHARED_INOTIFY !== '0'
+    sharedInotify
   });
 
   const cancelDirectoryCheck = (current: Session): void => {
@@ -612,6 +612,7 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   if (typeof coalesceEvents !== 'boolean') {
     throw new TypeError('coalesceEvents must be a boolean.');
   }
+  const sharedInotify = process.env.NSFW_LINUX_SHARED_INOTIFY !== '0';
   const NSFW = await resolveBinding(nativeBinding);
 
   const errorCallback: NonNullable<nsfw.Options['errorCallback']> =
@@ -656,7 +657,7 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
         respectGitignore,
         ...(gitignoreConfig === undefined ? {} : { gitignoreConfig }),
         followFileSymlinks,
-        sharedInotify: process.env.NSFW_LINUX_SHARED_INOTIFY !== '0',
+        sharedInotify,
         maxQueuedEvents,
         coalesceEvents
       });
@@ -665,7 +666,8 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
       throw new TypeError('options.errorCallback must be a function.');
     }
     implementation = await createFileWatcher(NSFW, context.watchPath, watchPath, eventCallback,
-      _errorCallback || undefined, debounceMS, effectivePaths, context.isWatchPath, [...excludedPatterns]);
+      _errorCallback || undefined, debounceMS, effectivePaths, context.isWatchPath, [...excludedPatterns],
+      sharedInotify);
   } else {
     throw new Error('Path must be a valid path to a file or a directory');
   }

@@ -7,8 +7,8 @@ const path = require('path');
 const { Worker } = require('worker_threads');
 
 const {
-  DEBOUNCE, WORKDIR: workDir, afterEach, barrier, beforeEach, countInotifyWatches, it, mkdirp, readDescriptors, remove,
-  waitForEvent, waitUntil, watchCountReaches
+  DEBOUNCE, WORKDIR: workDir, after, afterEach, barrier, before, beforeEach, countInotifyWatches, it, mkdirp,
+  readDescriptors, remove, waitForEvent, waitUntil, watchCountReaches
 } = require('./common');
 
 const nsfw = require('../dist');
@@ -27,6 +27,12 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
   const countInstances = () => readDescriptors(fd => fs.readlinkSync(`/proc/self/fd/${fd}`))
     .filter(target => target === 'anon_inode:inotify').length;
 
+  const originalMode = process.env.NSFW_LINUX_SHARED_INOTIFY;
+  before(() => { delete process.env.NSFW_LINUX_SHARED_INOTIFY; });
+  after(() => {
+    if (originalMode === undefined) delete process.env.NSFW_LINUX_SHARED_INOTIFY;
+    else process.env.NSFW_LINUX_SHARED_INOTIFY = originalMode;
+  });
   let started;
 
   beforeEach(async function() {
@@ -397,7 +403,7 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
     }
     const untilStarted = ({ created }) => waitUntil(() => created.length > 0, { message: 'The worker never started' });
 
-    for (const [order, workerFirst] of [['started first', false], ['started last', true]]) {
+    for (const [order, workerFirst] of [['worker first', true], ['main thread first', false]]) {
       it(`shares the watches of the main thread's, ${order}, and leaves them when it is terminated`, async function() {
         let inWorker;
         let ofMain;
@@ -455,6 +461,18 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
     afterEach(function() {
       delete process.env.NSFW_LINUX_SHARED_INOTIFY;
     });
+
+    for (const file of [false, true]) {
+      it(`captures private mode at the call that creates a ${file ? 'file' : 'directory'} watcher`, async function() {
+        const target = file ? inRoot('entry') : root;
+        if (file) await fsp.writeFile(target, '');
+        process.env.NSFW_LINUX_SHARED_INOTIFY = '0';
+        const first = watching(target);
+        delete process.env.NSFW_LINUX_SHARED_INOTIFY;
+        await Promise.all([first, watching(target)]);
+        assert.strictEqual(countInstances(), 2);
+      });
+    }
 
     it('gives each watcher created meanwhile an instance of its own', async function() {
       process.env.NSFW_LINUX_SHARED_INOTIFY = '0';

@@ -478,8 +478,9 @@ After raising the limit or excluding more, call `start()` again.
 
 The shared instance takes one slot against `fs.inotify.max_user_instances` and closes when its last watcher stops.
 If the kernel queue overflows (`fs.inotify.max_queued_events`), every active subscription with a registration in
-that instance receives the `events-lost` error and stops. A subscription whose own queue fills reports the same
-error independently.
+that instance receives a loss notification. A directory watcher stops and reports `events-lost` to `errorCallback`
+(or `root-changed` if its root has disappeared). A single-file watcher follows its existing recovery procedure
+and rechecks the file. A subscription whose own queue fills handles the loss independently.
 
 To isolate a watcher, set `NSFW_LINUX_SHARED_INOTIFY=0` before creating it. Each watcher created with this setting
 gets its own inotify instance and kernel queue. This can help diagnose queue pressure or a slow filesystem where

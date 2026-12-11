@@ -3,18 +3,24 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { describe } = require('node:test');
 const nsfw = require('../../dist');
-const { afterEach, barrier, it, mkdirp, waitForEvent, waitUntil } = require('../common');
+const { after, afterEach, barrier, before, it, mkdirp, waitForEvent, waitUntil } = require('../common');
 const fixture = require('./fixture');
 
 describe('Shared inotify queues', { skip: process.platform !== 'linux' }, function() {
   const { watchedPath, outsidePath, markerSignal, touch, untilLoopWaits } = fixture();
   const watches = [];
+  const originalMode = process.env.NSFW_LINUX_SHARED_INOTIFY;
+  before(() => { delete process.env.NSFW_LINUX_SHARED_INOTIFY; });
+  after(() => {
+    if (originalMode === undefined) delete process.env.NSFW_LINUX_SHARED_INOTIFY;
+    else process.env.NSFW_LINUX_SHARED_INOTIFY = originalMode;
+  });
 
-  async function start(directory) {
+  async function start(directory, options = {}) {
     const events = [];
     const errors = [];
     const watch = await nsfw(directory, batch => events.push(...batch), {
-      debounceMS: 5, errorCallback: (error, details) => errors.push([error.message, details.reason])
+      ...options, debounceMS: 5, errorCallback: (error, details) => errors.push([error.message, details.reason])
     });
     watches.push(watch);
     await watch.start();
@@ -47,13 +53,13 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     if (!limit) return;
     const active = await start(watchedPath);
     const quiet = await start(outsidePath);
-    const held = `/tmp/nsfw-test-inotify-hub-held-${process.pid}`;
-    const release = `/tmp/nsfw-test-release-inotify-hub-${process.pid}`;
+    const held = path.join(watchedPath, 'nsfw-test-inotify-hub-held');
+    const release = path.join(watchedPath, 'nsfw-test-release-inotify-hub');
     try {
       touch('nsfw-test-hold-inotify-hub');
       await waitUntil(() => fs.existsSync(held), { message: 'The hub never stopped reading' });
       createAndRemove(Math.ceil(limit / 2) + 1);
-      fs.writeFileSync(release, '');
+      fs.writeFileSync(release, '', { flag: 'wx' });
       const late = await start(outsidePath);
       await waitUntil(() => active.errors.length && quiet.errors.length, { message: 'Missing overflow callback' });
       const lost = [['Inotify event queue overflowed, events were lost', 'events-lost']];
@@ -62,10 +68,25 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       await barrier(late.events, outsidePath);
       assert.deepEqual(late.errors, []);
     } finally {
-      fs.writeFileSync(release, '');
+      if (!fs.existsSync(release)) fs.writeFileSync(release, '', { flag: 'wx' });
       await Promise.allSettled(watches.splice(0).map(watch => watch.stop()));
       for (const file of [release, held]) fs.rmSync(file, { force: true });
     }
+  });
+
+  it('rejects a reload when a neighbouring subscription discovers a terminal hub read error', async function() {
+    const quiet = await start(watchedPath, { respectGitignore: true });
+    const peer = await start(outsidePath);
+    await untilLoopWaits('nsfw-test-pause-after-read', 'nsfw-test-resume-event-loop');
+    try {
+      fs.writeFileSync(path.join(outsidePath, 'nsfw-test-fail-hub-read'), '');
+      await waitUntil(() => peer.errors.length > 0);
+      await assert.rejects(quiet.watch.reloadGitignore(), /Inotify read failed/);
+    } finally {
+      touch('nsfw-test-resume-event-loop');
+    }
+    await waitUntil(() => quiet.errors.length > 0);
+    assert.deepEqual(quiet.errors, peer.errors);
   });
 
   it('overflows a stalled subscription while the other drains the shared instance', async function(t) {

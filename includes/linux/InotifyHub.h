@@ -5,13 +5,16 @@
 #include <sys/types.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "../WatchError.h"
 #include "FileDescriptor.h"
 #include "InotifyDispatch.h"
 
@@ -38,7 +41,10 @@ private:
   InotifyHub();
   bool startThread();
   void work();
-  void pump();
+  // A normal reader takes one batch. A membership change or exact byte-position query also takes the finite
+  // prefix that was ready on entry, before changing which subscriptions own those events.
+  void pump(bool snapshot = true);
+  ssize_t readBatch();
   void fail(int error);
   void removeKernelWatch(int descriptor);
   // The instance, for a thread to wait for events on; -1 for none, which poll() skips.
@@ -54,23 +60,28 @@ private:
   FileDescriptor mWake;
   // fs.inotify.max_queued_events, read once: what the kernel's queue holds, and each subscription's.
   int mMaxQueuedEvents;
+  int mQueueLimit;
+  bool mMergeEvents;
   // Started with the second subscription.
   std::thread mThread;
 
   // Guards the rest, and the queue of every subscription. Taken after the event handling lock of a watcher, see
   // InotifyEventLoop::lockEventHandling(), and never held while taking another lock.
   std::mutex mMutex;
+  std::condition_variable mClosed;
   InotifyDispatch mDispatch;
   // By their number in the dispatch, null where there is none.
   std::vector<InotifySubscription *> mSubscriptions;
   std::vector<InotifyDispatch::Delivery> mDeliveries;
   std::unique_ptr<char[]> mReadBuffer;
+  size_t mPartialBytes = 0;
   bool mStopping = false;
   // Reading the instance failed, with this error, 0 for an end of file: every subscription's read() fails with it.
   bool mFailed = false;
   int mFailure = 0;
 #ifdef NSFW_TEST_SLOW_1
   std::chrono::steady_clock::time_point mHeldUntil{};
+  std::string mReleaseFile;
 #endif
   bool isHeld();
 };
@@ -96,7 +107,8 @@ public:
   // Like inotify_rm_watch(): 0, or -1 with errno set to EINVAL for a watch that is gone.
   int removeWatch(int descriptor);
   // What the queue holds, in bytes, once it has everything the kernel queued so far.
-  size_t queuedBytes();
+  bool queuedBytes(size_t &bytes, WatchError &error);
+  static std::string readError(int error);
   // Like read() on a non-blocking inotify descriptor: whole events, or -1 with errno set, EAGAIN when none is queued.
   ssize_t read(char *buffer, size_t size);
   // Readable while read() has something to return, an error included.
@@ -111,8 +123,9 @@ public:
 #ifdef NSFW_TEST_SLOW_1
   // Has the next reads fail with EBADF.
   void failReads();
-  // Stops the hub from reading the kernel's queue until /tmp/nsfw-test-release-inotify-hub-<pid> shows up.
-  void holdHub();
+  // Stops the reader until the fixture creates its release file or one minute passes.
+  void holdHub(const std::string &directory);
+  void failHubRead();
 #endif
 
 private:

@@ -10,7 +10,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "DescriptorTable.h"
 
 // Which subscribers watch each directory that an inotify instance they share watches, and which of them each event
 // read from it is for. The kernel keeps one watch per directory in an instance, whoever adds it, so a kernel watch
@@ -44,6 +43,9 @@ public:
   // Once leave() released its watches.
   void unsubscribe(Subscriber subscriber);
   size_t subscribers() const { return mSubscriberCount; }
+#ifdef NSFW_TEST_SLOW_1
+  bool hasSubscriber(Subscriber id) const { return id < mStates.size() && mStates[id]; }
+#endif
 
   // inotify_add_watch() gave kernelDescriptor to subscriber, which asked for mask: its descriptor for that watch, the
   // one it has if it watches the directory already. The masks it asks for add up, as with IN_MASK_ADD.
@@ -89,75 +91,54 @@ private:
     Subscriber subscriber() const { return member - 1; }
   };
   // The owners by kernel descriptor, each at its place in a page of consecutive descriptors. The kernel gives the
-  // watches of a tree scanned at once consecutive descriptors, which fill their pages: a watcher alone in its instance
-  // keeps little more than 4 bytes per directory here, and nothing else. A page goes with its last owner, so at worst,
-  // with one owner left per page, each takes what a page does.
+  // watches of a tree scanned at once consecutive descriptors, which fill their pages. Each slot takes four bytes.
+  // A page is freed with its last owner.
   class Owners {
   public:
     // Null when the descriptor has none.
     Owner *find(int kernelDescriptor);
     void insert(int kernelDescriptor, Subscriber subscriber, uint32_t events);
     void erase(int kernelDescriptor);
-    // visit(kernelDescriptor, owner) for each one.
-    template <typename Visit>
-    void forEach(Visit visit) const {
-      for (const auto &page : mPages) {
-        for (int index = 0; index < OWNERS_PER_PAGE; ++index) {
-          if (page.second.owners[index].member != 0) {
-            visit(page.first * OWNERS_PER_PAGE + index, page.second.owners[index]);
-          }
-        }
-      }
-    }
+    static constexpr int OWNERS_PER_PAGE = 64;
 
   private:
-    static constexpr int OWNERS_PER_PAGE = 64;
     struct Page {
       Owner owners[OWNERS_PER_PAGE] = {};
       uint32_t used = 0;
     };
 
-    // By the descriptor of their first place over OWNERS_PER_PAGE.
     std::unordered_map<int, Page> mPages;
   };
   // The watch of a subscriber that found the kernel's added, under a descriptor of its own.
   struct Joiner {
-    int kernelDescriptor;
     int descriptor;
     uint32_t subscriber : 20;
     uint32_t events : 12;
-
-    int key() const { return kernelDescriptor; }
   };
   // What Owner::member holds.
   static constexpr Subscriber MAX_SUBSCRIBERS = (1 << 20) - 1;
   static_assert(IN_ALL_EVENTS == 0xfff, "Owner::events and Joiner::events hold the IN_ALL_EVENTS bits");
 
-  // The kernel descriptor of a joiner's watch, by its own.
-  struct Translation {
-    int descriptor;
-    int kernelDescriptor;
-
-    int key() const { return descriptor; }
-  };
-
   struct State {
-    size_t watches = 0;
     int lastTranslated;
-    DescriptorTable<Translation> translations;
+    // Own registrations are dense in the common single-root case. Keep one bit per occupied wd so teardown only
+    // visits this subscriber's registrations. Joined registrations can be sparse and also need their kernel wd.
+    std::unordered_map<int, uint64_t> ownedPages;
+    std::unordered_map<int, int> translations;
     bool leaving = false;
-    // While leaving: the kernel descriptors of the watches not released yet.
-    std::vector<int> held;
+    bool empty() const { return ownedPages.empty() && translations.empty(); }
   };
 
+  using Joiners = std::unordered_multimap<int, Joiner>;
   bool isTranslated(int descriptor) const { return descriptor >= mFirstTranslated; }
   int translate(State &state, int kernelDescriptor);
-  Joiner *findJoiner(int kernelDescriptor, Subscriber subscriber);
+  Joiners::iterator findJoiner(int kernelDescriptor, Subscriber subscriber);
+  void eraseOwner(int kernelDescriptor, State &state);
 
   const int mFirstTranslated;
   const int mLastDescriptor;
   Owners mOwners;
-  DescriptorTable<Joiner> mJoiners;
+  Joiners mJoiners;
   // By subscriber, null where there is none.
   std::vector<std::unique_ptr<State>> mStates;
   size_t mSubscriberCount = 0;

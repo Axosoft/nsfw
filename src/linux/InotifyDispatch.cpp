@@ -32,6 +32,7 @@ void InotifyDispatch::unsubscribe(Subscriber subscriber) {
 }
 
 InotifyDispatch::Owner *InotifyDispatch::Owners::find(int kernelDescriptor) {
+  if (kernelDescriptor < 1) return nullptr;
   auto page = mPages.find(kernelDescriptor / OWNERS_PER_PAGE);
   if (page == mPages.end()) {
     return nullptr;
@@ -54,14 +55,23 @@ void InotifyDispatch::Owners::erase(int kernelDescriptor) {
   }
 }
 
-InotifyDispatch::Joiner *InotifyDispatch::findJoiner(int kernelDescriptor, Subscriber subscriber) {
-  return mJoiners.find(kernelDescriptor, [subscriber](const Joiner &joiner) {
-    return joiner.subscriber == subscriber;
-  });
+InotifyDispatch::Joiners::iterator InotifyDispatch::findJoiner(int kernelDescriptor, Subscriber subscriber) {
+  const auto range = mJoiners.equal_range(kernelDescriptor);
+  for (auto it = range.first; it != range.second; ++it) {
+    if (it->second.subscriber == subscriber) return it;
+  }
+  return mJoiners.end();
 }
 
 bool InotifyDispatch::isWatched(int kernelDescriptor) {
-  return mOwners.find(kernelDescriptor) != nullptr || mJoiners.find(kernelDescriptor) != nullptr;
+  return mOwners.find(kernelDescriptor) != nullptr || mJoiners.find(kernelDescriptor) != mJoiners.end();
+}
+
+void InotifyDispatch::eraseOwner(int kernelDescriptor, State &state) {
+  auto page = state.ownedPages.find(kernelDescriptor / Owners::OWNERS_PER_PAGE);
+  page->second &= ~(UINT64_C(1) << (kernelDescriptor % Owners::OWNERS_PER_PAGE));
+  if (page->second == 0) state.ownedPages.erase(page);
+  mOwners.erase(kernelDescriptor);
 }
 
 // The next descriptor of its own that the subscriber doesn't hold.
@@ -70,9 +80,9 @@ int InotifyDispatch::translate(State &state, int kernelDescriptor) {
   int descriptor = state.lastTranslated;
   do {
     descriptor = descriptor == mLastDescriptor ? mFirstTranslated : descriptor + 1;
-  } while (state.translations.find(descriptor) != nullptr);
+  } while (state.translations.count(descriptor) != 0);
   state.lastTranslated = descriptor;
-  state.translations.insert({ descriptor, kernelDescriptor });
+  state.translations.emplace(descriptor, kernelDescriptor);
   return descriptor;
 }
 
@@ -83,23 +93,25 @@ int InotifyDispatch::add(Subscriber subscriber, int kernelDescriptor, uint32_t m
     owner->events |= events;
     return kernelDescriptor;
   }
-  if (Joiner *joiner = findJoiner(kernelDescriptor, subscriber)) {
-    joiner->events |= events;
-    return joiner->descriptor;
+  auto joiner = findJoiner(kernelDescriptor, subscriber);
+  if (joiner != mJoiners.end()) {
+    joiner->second.events |= events;
+    return joiner->second.descriptor;
   }
   State &state = *mStates[subscriber];
   // The kernel's descriptor is new to the subscriber only when the kernel's watch is: one that another subscriber
   // kept may be one this subscriber had before, with that descriptor.
-  const bool added = owner == nullptr && mJoiners.find(kernelDescriptor) == nullptr;
+  const bool added = owner == nullptr && mJoiners.find(kernelDescriptor) == mJoiners.end();
   int descriptor = kernelDescriptor;
-  if (added && !isTranslated(kernelDescriptor)) {
+  if (added && kernelDescriptor > 0 && !isTranslated(kernelDescriptor)) {
+    auto &bits = state.ownedPages[kernelDescriptor / Owners::OWNERS_PER_PAGE];
+    bits |= UINT64_C(1) << (kernelDescriptor % Owners::OWNERS_PER_PAGE);
     mOwners.insert(kernelDescriptor, subscriber, events);
   } else {
     descriptor = translate(state, kernelDescriptor);
     if (descriptor == -1) return -1;
-    mJoiners.insert({ kernelDescriptor, descriptor, subscriber, events });
+    mJoiners.emplace(kernelDescriptor, Joiner{descriptor, subscriber, events});
   }
-  ++state.watches;
   return descriptor;
 }
 
@@ -107,11 +119,11 @@ InotifyDispatch::Removal InotifyDispatch::remove(Subscriber subscriber, int desc
   State &state = *mStates[subscriber];
   int kernelDescriptor = descriptor;
   if (isTranslated(descriptor)) {
-    Translation *translation = state.translations.find(descriptor);
-    if (translation == nullptr) {
+    auto translation = state.translations.find(descriptor);
+    if (translation == state.translations.end()) {
       return { -1, false };
     }
-    kernelDescriptor = translation->kernelDescriptor;
+    kernelDescriptor = translation->second;
     state.translations.erase(translation);
     mJoiners.erase(findJoiner(kernelDescriptor, subscriber));
   } else {
@@ -119,9 +131,8 @@ InotifyDispatch::Removal InotifyDispatch::remove(Subscriber subscriber, int desc
     if (owner == nullptr || !owner->is(subscriber)) {
       return { -1, false };
     }
-    mOwners.erase(descriptor);
+    eraseOwner(descriptor, state);
   }
-  --state.watches;
   return { kernelDescriptor, !isWatched(kernelDescriptor) };
 }
 
@@ -136,7 +147,7 @@ void InotifyDispatch::route(int kernelDescriptor, uint32_t mask, std::vector<Del
     mPendingIgnored.clear();
     for (Subscriber subscriber = 0; subscriber < mStates.size(); ++subscriber) {
       const State *state = mStates[subscriber].get();
-      if (state != nullptr && !state->leaving && state->watches > 0) {
+      if (state != nullptr && !state->leaving && !state->empty()) {
         deliveries.push_back({ subscriber, -1 });
       }
     }
@@ -158,21 +169,17 @@ void InotifyDispatch::route(int kernelDescriptor, uint32_t mask, std::vector<Del
     // The kernel removed the watch: its directory is gone, or its filesystem unmounted.
     if (owner != nullptr) {
       State &state = *mStates[owner->subscriber()];
-      if (!state.leaving) {
-        --state.watches;
-        deliveries.push_back({ owner->subscriber(), kernelDescriptor });
-      }
-      mOwners.erase(kernelDescriptor);
+      if (!state.leaving) deliveries.push_back({ owner->subscriber(), kernelDescriptor });
+      eraseOwner(kernelDescriptor, state);
     }
-    while (Joiner *joiner = mJoiners.find(kernelDescriptor)) {
-      State &state = *mStates[joiner->subscriber];
-      if (!state.leaving) {
-        state.translations.erase(state.translations.find(joiner->descriptor));
-        --state.watches;
-        deliveries.push_back({ joiner->subscriber, joiner->descriptor });
-      }
-      mJoiners.erase(joiner);
+    const auto range = mJoiners.equal_range(kernelDescriptor);
+    for (auto it = range.first; it != range.second; ++it) {
+      const auto &joiner = it->second;
+      State &state = *mStates[joiner.subscriber];
+      state.translations.erase(joiner.descriptor);
+      if (!state.leaving) deliveries.push_back({ joiner.subscriber, joiner.descriptor });
     }
+    mJoiners.erase(range.first, range.second);
     return;
   }
 
@@ -182,46 +189,28 @@ void InotifyDispatch::route(int kernelDescriptor, uint32_t mask, std::vector<Del
   if (owner != nullptr && (forAll || (mask & owner->events)) && !mStates[owner->subscriber()]->leaving) {
     deliveries.push_back({ owner->subscriber(), kernelDescriptor });
   }
-  mJoiners.forEach(kernelDescriptor, [&](const Joiner &joiner) {
+  const auto range = mJoiners.equal_range(kernelDescriptor);
+  for (auto it = range.first; it != range.second; ++it) {
+    const auto &joiner = it->second;
     if ((forAll || (mask & joiner.events)) && !mStates[joiner.subscriber]->leaving) {
       deliveries.push_back({ joiner.subscriber, joiner.descriptor });
     }
-  });
+  }
 }
 
 bool InotifyDispatch::leave(Subscriber subscriber, size_t limit, std::vector<int> &unwatched) {
   State &state = *mStates[subscriber];
-  if (!state.leaving) {
-    state.leaving = true;
-    state.translations.clear();
-    state.held.reserve(state.watches);
-    mOwners.forEach([&state, subscriber](int kernelDescriptor, const Owner &owner) {
-      if (owner.is(subscriber)) {
-        state.held.push_back(kernelDescriptor);
-      }
-    });
-    mJoiners.forEach([&state, subscriber](const Joiner &joiner) {
-      if (joiner.subscriber == subscriber) {
-        state.held.push_back(joiner.kernelDescriptor);
-      }
-    });
-    state.watches = 0;
-  }
-  for (; limit > 0 && !state.held.empty(); --limit) {
-    const int kernelDescriptor = state.held.back();
-    state.held.pop_back();
-    // Neither when the kernel removed the watch meanwhile, see route().
-    const Owner *owner = mOwners.find(kernelDescriptor);
-    if (owner != nullptr && owner->is(subscriber)) {
-      mOwners.erase(kernelDescriptor);
-    } else if (Joiner *joiner = findJoiner(kernelDescriptor, subscriber)) {
-      mJoiners.erase(joiner);
+  state.leaving = true;
+  while (limit-- && !state.empty()) {
+    int descriptor;
+    if (!state.translations.empty()) {
+      descriptor = state.translations.begin()->first;
     } else {
-      continue;
+      auto page = state.ownedPages.begin();
+      descriptor = page->first * Owners::OWNERS_PER_PAGE + __builtin_ctzll(page->second);
     }
-    if (!isWatched(kernelDescriptor)) {
-      unwatched.push_back(kernelDescriptor);
-    }
+    const Removal removal = remove(subscriber, descriptor);
+    if (removal.last) unwatched.push_back(removal.kernelDescriptor);
   }
-  return !state.held.empty();
+  return !state.empty();
 }

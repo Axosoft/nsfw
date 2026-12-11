@@ -86,10 +86,10 @@ def count_watches(proc):
     return watches
 
 
-def sample(module, roots, binding, private):
+def sample(module, roots, binding, shared):
     env = {**os.environ, "NSFW_NATIVE_BINDING": str(binding)}
-    if private:
-        env["NSFW_LINUX_SHARED_INOTIFY"] = "0"
+    if shared is not None:
+        env["NSFW_LINUX_SHARED_INOTIFY"] = "1" if shared else "0"
     command = ["node", "--expose-gc", "-e", NODE_WORKER, str(module), *map(str, roots)]
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         proc = Path("/proc") / str(process.pid)
@@ -155,7 +155,7 @@ def main():
         order = variants if round_number % 2 else reversed(variants)
         for variant, binding in order:
             try:
-                result = sample(module, roots, binding, variant == "private")
+                result = sample(module, roots, binding, variant != "private" if args.compare_private else None)
             except (OSError, ValueError, RuntimeError) as error:
                 parser.exit(1, f"{variant} round {round_number}: {error}\n")
             if round_number:

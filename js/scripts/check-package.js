@@ -19,8 +19,8 @@ const prebuilds = [
 ].map(file => `prebuilds/${file}`);
 const required = [...prebuilds, 'package.json', 'js/dist/index.js', 'js/dist/index.d.ts', 'js/dist/native-binding.js',
   'binding.gyp', 'src/NSFW.cpp', 'README.md', 'LICENSE', 'CHANGELOG.md'];
-// The nine prebuilds with event coalescing packed to 3207 kB. Allow for small changes across toolchains.
-const maxPackedBytes = 3264 * 1024;
+// Allow for the nine prebuilds and the native sources for event coalescing and shared inotify watches.
+const maxPackedBytes = 3328 * 1024;
 
 const tarball = process.argv[2];
 if (!tarball) {

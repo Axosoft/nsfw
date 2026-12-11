@@ -965,26 +965,41 @@ static Napi::Value IsLocalGitignorePath(const Napi::CallbackInfo &info) {
 // returns what each operation returned.
 static Napi::Value RunInotifyDispatch(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
-  const Napi::Array operations = info[0].As<Napi::Array>();
-  InotifyDispatch dispatch(info[1].As<Napi::Number>().Int32Value(), info[2].As<Napi::Number>().Int32Value());
+  const auto integer = [env](Napi::Value value, int64_t minimum, int64_t maximum) {
+    const double n = value.IsNumber() ? value.As<Napi::Number>().DoubleValue() : NAN;
+    if (!(n >= minimum && n <= maximum) || std::floor(n) != n) {
+      throw Napi::RangeError::New(env, "Invalid inotify replay argument");
+    }
+    return static_cast<int64_t>(n);
+  };
+  if (!info[0].IsArray()) throw Napi::TypeError::New(env, "Expected inotify replay operations");
+  const auto operations = info[0].As<Napi::Array>();
+  const int first = static_cast<int>(integer(info[1], 1, INT_MAX));
+  InotifyDispatch dispatch(first, static_cast<int>(integer(info[2], first, INT_MAX)));
   Napi::Array results = Napi::Array::New(env, operations.Length());
   for (uint32_t i = 0; i < operations.Length(); ++i) {
+    if (!operations.Get(i).IsArray()) throw Napi::TypeError::New(env, "Expected an inotify replay operation");
     const Napi::Array operation = operations.Get(i).As<Napi::Array>();
     const std::string name = operation.Get(0u).As<Napi::String>().Utf8Value();
-    const auto argument = [&operation](uint32_t index) {
-      return operation.Get(index).As<Napi::Number>().Int64Value();
-    };
+    const auto argument = [&](uint32_t index) { return integer(operation.Get(index), 0, UINT32_MAX); };
     // The first argument of the operations on a subscriber, and on a kernel watch.
-    const auto subscriber = [&argument]() { return static_cast<InotifyDispatch::Subscriber>(argument(1)); };
-    const auto kernelDescriptor = [&argument]() { return static_cast<int>(argument(1)); };
+    const auto subscriber = [&]() {
+      const auto id = static_cast<InotifyDispatch::Subscriber>(argument(1));
+      if (!dispatch.hasSubscriber(id)) throw Napi::RangeError::New(env, "Unknown inotify replay subscriber");
+      return id;
+    };
+    const auto kernelDescriptor = [&](uint32_t index) {
+      return static_cast<int>(integer(operation.Get(index), INT_MIN, INT_MAX));
+    };
     Napi::Value result = env.Null();
     if (name == "subscribe") {
       result = Napi::Number::New(env, dispatch.subscribe());
     } else if (name == "unsubscribe") {
       dispatch.unsubscribe(subscriber());
     } else if (name == "add") {
-      result = Napi::Number::New(env,
-        dispatch.add(subscriber(), static_cast<int>(argument(2)), static_cast<uint32_t>(argument(3))));
+      const int wd = kernelDescriptor(2);
+      if (wd == -1) throw Napi::RangeError::New(env, "Invalid kernel watch descriptor");
+      result = Napi::Number::New(env, dispatch.add(subscriber(), wd, static_cast<uint32_t>(argument(3))));
     } else if (name == "remove") {
       const InotifyDispatch::Removal removal = dispatch.remove(subscriber(), static_cast<int>(argument(2)));
       if (removal.kernelDescriptor != -1) {
@@ -994,10 +1009,10 @@ static Napi::Value RunInotifyDispatch(const Napi::CallbackInfo &info) {
         result = removed;
       }
     } else if (name == "removalQueued") {
-      dispatch.removalQueued(kernelDescriptor());
+      dispatch.removalQueued(kernelDescriptor(1));
     } else if (name == "route") {
       std::vector<InotifyDispatch::Delivery> deliveries;
-      dispatch.route(kernelDescriptor(), static_cast<uint32_t>(argument(2)), deliveries);
+      dispatch.route(kernelDescriptor(1), static_cast<uint32_t>(argument(2)), deliveries);
       Napi::Array routed = Napi::Array::New(env, deliveries.size());
       for (uint32_t delivery = 0; delivery < deliveries.size(); ++delivery) {
         Napi::Array pair = Napi::Array::New(env, 2);

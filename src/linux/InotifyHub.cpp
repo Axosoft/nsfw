@@ -3,6 +3,10 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
+#include <sys/sysctl.h>
+#endif
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -34,6 +38,13 @@ private:
 int readMaxQueuedEvents() {
   // The default, where /proc can't tell.
   int maxQueuedEvents = 16384;
+#ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
+  size_t size = sizeof(maxQueuedEvents);
+  if (sysctlbyname("vfs.inotify.max_queued_events", &maxQueuedEvents, &size, nullptr, 0) == 0 && maxQueuedEvents > 0) {
+    return maxQueuedEvents;
+  }
+  return 16384;
+#else
   FILE *file = fopen("/proc/sys/fs/inotify/max_queued_events", "r");
   if (file != NULL) {
     int value;
@@ -43,6 +54,17 @@ int readMaxQueuedEvents() {
     fclose(file);
   }
   return maxQueuedEvents;
+#endif
+}
+
+bool mergeEvents() {
+#ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
+  int enabled = 1;
+  size_t size = sizeof(enabled);
+  return sysctlbyname("vfs.inotify.coalesce", &enabled, &size, nullptr, 0) != 0 || enabled != 0;
+#else
+  return true;
+#endif
 }
 
 // An eventfd is readable from a write until the next read.
@@ -62,11 +84,6 @@ void clearEvent(int descriptor) {
   } while (taken == -1 && errno == EINTR);
 }
 
-#ifdef NSFW_TEST_SLOW_1
-std::string testPath(const char *name) {
-  return "/tmp/nsfw-test-" + std::string(name) + "-" + std::to_string(getpid());
-}
-#endif
 
 }
 
@@ -75,6 +92,8 @@ InotifyHub::InotifyHub():
   mKernel(inotify_init1(IN_CLOEXEC | IN_NONBLOCK)),
   mWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
   mMaxQueuedEvents(readMaxQueuedEvents()),
+  mQueueLimit(mMaxQueuedEvents),
+  mMergeEvents(mergeEvents()),
   mReadBuffer(new char[READ_SIZE]) {}
 
 std::shared_ptr<InotifyHub> InotifyHub::create() {
@@ -132,49 +151,76 @@ void InotifyHub::work() {
     if (ready > 0 && inputs[1].revents) {
       clearEvent(mWake.get());
     }
-    pump();
+    pump(false);
   }
 }
 
-// Reads the instance until nothing is queued and gives each event to the subscriptions it is for, with the lock held.
-// Whatever the kernel queued before the call is in their queues once it returns, which is what lets a subscription
-// tell how much it has queued, or that nothing is. Reading until it fails costs the same as asking FIONREAD first, and
-// works where that isn't supported.
-void InotifyHub::pump() {
-  if (mFailed || isHeld()) {
-    return;
+// A single nonblocking read under the hub lock. libinotify uses a stream socket, so a read may end inside a record.
+ssize_t InotifyHub::readBatch() {
+  char *buffer = mReadBuffer.get();
+  ssize_t received;
+  do {
+    received = read(mKernel.get(), buffer + mPartialBytes, READ_SIZE - mPartialBytes);
+  } while (received < 0 && errno == EINTR);
+  if (received <= 0) {
+    if (received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) fail(received == 0 ? 0 : errno);
+    return 0;
   }
+#ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
+  // These FreeBSD tunables apply to live kernel instances too.
+  mQueueLimit = readMaxQueuedEvents();
+  mMergeEvents = mergeEvents();
+#endif
+  const size_t size = mPartialBytes + received;
+  size_t position = 0;
+  while (size - position >= sizeof(inotify_event)) {
+    inotify_event event;
+    std::memcpy(&event, buffer + position, sizeof(event));
+    if (event.len > READ_SIZE - sizeof(event)) {
+      fail(EIO);
+      return 0;
+    }
+    const size_t length = sizeof(event) + event.len;
+    if (length > size - position) break;
+    const char *name = buffer + position + sizeof(event);
+    mDeliveries.clear();
+    mDispatch.route(event.wd, event.mask, mDeliveries);
+    for (const auto &delivery : mDeliveries) {
+      auto *subscription = mSubscriptions[delivery.subscriber];
+      if (subscription) subscription->queue(delivery.descriptor, event, name);
+    }
+    position += length;
+  }
+  mPartialBytes = size - position;
+  if (mPartialBytes) std::memmove(buffer, buffer + position, mPartialBytes);
+  return received;
+}
+
+void InotifyHub::pump(bool snapshot) {
+  if (mFailed || isHeld()) return;
   try {
-    for (;;) {
-      ssize_t bytesRead;
-      do {
-        bytesRead = read(mKernel.get(), mReadBuffer.get(), READ_SIZE);
-      } while (bytesRead == -1 && errno == EINTR);
-      if (bytesRead == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        return;
+    // The usual case is an empty instance. Ask its size only after the first successful read.
+    if (readBatch() == 0 || !snapshot) return;
+    int pending = 0;
+    int result;
+    do {
+      result = ioctl(mKernel.get(), FIONREAD, &pending);
+    } while (result == -1 && errno == EINTR);
+    if (result == 0 && pending >= 0) {
+      while (pending > 0) {
+        const auto taken = readBatch();
+        if (!taken) break;
+        pending -= static_cast<int>(taken);
       }
-      if (bytesRead <= 0) {
-        fail(bytesRead == 0 ? 0 : errno);
-        return;
+    } else {
+      // A transport without FIONREAD can still prove its prefix complete by reaching EAGAIN. Under continuous
+      // traffic, bound the attempt and report loss rather than attaching a new member to an unknown generation.
+      for (int batch = 0; batch < 128; ++batch) {
+        if (readBatch() == 0) return;
       }
-      for (ssize_t position = 0; position < bytesRead;) {
-        inotify_event event;
-        std::memcpy(&event, mReadBuffer.get() + position, sizeof(event));
-        const char *name = mReadBuffer.get() + position + sizeof(event);
-        position += sizeof(event) + event.len;
-        mDeliveries.clear();
-        mDispatch.route(event.wd, event.mask, mDeliveries);
-        for (const InotifyDispatch::Delivery &delivery : mDeliveries) {
-          // None for one that is going away, see ~InotifySubscription().
-          InotifySubscription *subscription = mSubscriptions[delivery.subscriber];
-          if (subscription != nullptr) {
-            subscription->queue(delivery.descriptor, event, name);
-          }
-        }
-      }
+      fail(EOVERFLOW);
     }
   } catch (const std::exception &) {
-    // Out of memory with events read and not queued: no subscription can tell which ones it lost.
     fail(ENOMEM);
   }
 }
@@ -193,7 +239,7 @@ void InotifyHub::fail(int error) {
 bool InotifyHub::isHeld() {
 #ifdef NSFW_TEST_SLOW_1
   if (mHeldUntil == std::chrono::steady_clock::time_point{}) return false;
-  if (std::chrono::steady_clock::now() < mHeldUntil && access(testPath("release-inotify-hub").c_str(), F_OK) != 0) {
+  if (std::chrono::steady_clock::now() < mHeldUntil && access(mReleaseFile.c_str(), F_OK) != 0) {
     return true;
   }
   mHeldUntil = {};
@@ -218,10 +264,15 @@ std::unique_ptr<InotifySubscription> InotifySubscription::create(bool shared) {
     registryLock.lock();
     subscription->mHub = sharedHub.lock();
     if (subscription->mHub) {
-      std::lock_guard<std::mutex> lock(subscription->mHub->mMutex);
+      std::unique_lock<std::mutex> lock(subscription->mHub->mMutex);
       if (!subscription->mHub->mStopping && !subscription->mHub->mFailed) {
         return subscription->subscribe() ? std::move(subscription) : nullptr;
       }
+      if (subscription->mHub->mStopping) {
+        subscription->mHub->mClosed.wait(lock, [&] { return !subscription->mHub->mKernel.isOpen(); });
+      }
+      lock.unlock();
+      subscription->mHub.reset();
     }
   }
   subscription->mHub = InotifyHub::create();
@@ -248,7 +299,11 @@ bool InotifySubscription::subscribe() {
 void InotifyHub::removeKernelWatch(int descriptor) {
   // The kernel may already have removed it. Only a successful removal queues an acknowledgement of our own.
   if (inotify_rm_watch(mKernel.get(), descriptor) == 0) {
-    mDispatch.removalQueued(descriptor);
+    try {
+      mDispatch.removalQueued(descriptor);
+    } catch (const std::exception &) {
+      fail(ENOMEM);
+    }
   }
 }
 
@@ -259,6 +314,12 @@ InotifySubscription::~InotifySubscription() {
   if (mHub->mDispatch.subscribers() == 1) {
     // close() releases the whole tree in one operation. An overlapping start() acquires a fresh instance.
     mHub->mStopping = true;
+    signalEvent(mHub->mWake.get());
+    lock.unlock();
+    if (mHub->mThread.joinable()) mHub->mThread.join();
+    lock.lock();
+    mHub->mKernel.reset();
+    mHub->mClosed.notify_all();
     return;
   }
   try {
@@ -302,10 +363,33 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask) {
       errno = mHub->mFailure ? mHub->mFailure : EIO;
       return -1;
     }
-    const int kernelDescriptor = inotify_add_watch(mHub->mKernel.get(), path, mask | InotifyHub::WATCH_FLAGS);
-    if (kernelDescriptor == -1) {
-      error = errno;
-    } else {
+    for (;;) {
+      // A descendant can become another subscription's root. Capture moves from the start so the per-member
+      // masks can linearize its ordinary events and its root moves at the same registration boundary.
+      const int kernelDescriptor = inotify_add_watch(mHub->mKernel.get(), path,
+        mask | InotifyHub::WATCH_FLAGS | IN_MOVE_SELF);
+      if (kernelDescriptor == -1) {
+        error = errno;
+        break;
+      }
+      if (mHub->mDispatch.isWatched(kernelDescriptor)) {
+        // The kernel may have removed the former watch *during* add_watch and reused its number for this path.
+        // Consume its automatic IN_IGNORED under the old membership. If it ended, retry at the path: it could
+        // equally be this watch that just ended. A join becomes effective after this prefix.
+        mHub->pump();
+        if (mHub->mFailed) {
+          error = mHub->mFailure ? mHub->mFailure : EIO;
+          break;
+        }
+        if (!mHub->mDispatch.isWatched(kernelDescriptor)) {
+          mHub->removeKernelWatch(kernelDescriptor);
+          if (mHub->mFailed) {
+            error = mHub->mFailure;
+            break;
+          }
+          continue;
+        }
+      }
       try {
         descriptor = mHub->mDispatch.add(mSubscriber, kernelDescriptor, mask);
         if (descriptor == -1) {
@@ -316,6 +400,7 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask) {
         mHub->fail(ENOMEM);
         error = ENOMEM;
       }
+      break;
     }
   }
   if (descriptor == -1) {
@@ -353,11 +438,21 @@ int InotifySubscription::removeWatch(int descriptor) {
   return 0;
 }
 
-size_t InotifySubscription::queuedBytes() {
+std::string InotifySubscription::readError(int error) {
+  return error == 0 ? "Inotify read failed: unexpected end of file" :
+    "Inotify read failed: " + std::generic_category().message(error);
+}
+
+bool InotifySubscription::queuedBytes(size_t &bytes, WatchError &error) {
   CancellationGuard uncancelled;
   std::lock_guard<std::mutex> lock(mHub->mMutex);
   mHub->pump();
-  return queuedSize();
+  bytes = queuedSize();
+  if (isFailingReads() || mHub->mFailed) {
+    error = {readError(isFailingReads() ? EBADF : mHub->mFailure)};
+    return false;
+  }
+  return true;
 }
 
 ssize_t InotifySubscription::read(char *buffer, size_t size) {
@@ -366,7 +461,7 @@ ssize_t InotifySubscription::read(char *buffer, size_t size) {
   {
     CancellationGuard uncancelled;
     std::lock_guard<std::mutex> lock(mHub->mMutex);
-    mHub->pump();
+    if (!queuedSize()) mHub->pump(false);
     if (isFailingReads()) {
       taken = -1;
       error = EBADF;
@@ -437,7 +532,7 @@ bool InotifySubscription::waitReadable(int timeout) {
     int kernelDescriptor;
     {
       std::lock_guard<std::mutex> lock(mHub->mMutex);
-      mHub->pump();
+      mHub->pump(false);
       if (mReadable) {
         return true;
       }
@@ -466,13 +561,13 @@ void InotifySubscription::queue(int descriptor, const inotify_event &kernelEvent
     queueOverflow();
     return;
   }
-  if (mQueuedEvents >= static_cast<size_t>(mHub->mMaxQueuedEvents)) {
+  if (mQueuedEvents >= static_cast<size_t>(mHub->mQueueLimit)) {
     queueOverflow();
     return;
   }
   inotify_event event = kernelEvent;
   event.wd = descriptor;
-  if (mLastEvent != NO_EVENT) {
+  if (mHub->mMergeEvents && mLastEvent != NO_EVENT) {
     inotify_event last;
     const char *lastStart = mQueue.data() + mLastEvent;
     std::memcpy(&last, lastStart, sizeof(last));
@@ -525,12 +620,18 @@ void InotifySubscription::failReads() {
   setReadable(true);
 }
 
-void InotifySubscription::holdHub() {
+void InotifySubscription::failHubRead() {
   std::lock_guard<std::mutex> lock(mHub->mMutex);
+  mHub->fail(EIO);
+}
+
+void InotifySubscription::holdHub(const std::string &directory) {
+  std::lock_guard<std::mutex> lock(mHub->mMutex);
+  mHub->mReleaseFile = directory + "/nsfw-test-release-inotify-hub";
   mHub->mHeldUntil = std::chrono::steady_clock::now() + std::chrono::minutes(1);
   signalEvent(mHub->mWake.get());
   // Tells the spec that nothing is read from now on.
-  int held = open(testPath("inotify-hub-held").c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);
+  int held = open((directory + "/nsfw-test-inotify-hub-held").c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
   if (held != -1) {
     close(held);
   }

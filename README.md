@@ -242,6 +242,9 @@ watcher and rescan what you track. A limit below what one native read can queue 
 Linux, a full buffer on Windows) can overflow even while the thread is idle. Each event takes a few hundred bytes
 natively. Default `1000000`; a positive integer. Only for a watched directory: a watched file keeps the default, and
 recovers from an overflow on its own, see [Watching a single file](#watching-a-single-file).
+- coalesceEvents: when `true`, a `MODIFIED` event is dropped while an event of the same path and kind, `CREATED` or
+`MODIFIED`, waits to be delivered, see [Coalescing events](#coalescing-events). Default `false`, which reports every
+event. Only for a watched directory: a watched file reports the same events either way.
 
 ### Reloading Git ignore rules
 
@@ -262,6 +265,32 @@ The promise rejects if the watcher is stopped or stopping, if the native watch f
 readiness, or if rules or watches could not be refreshed. A failed read keeps that file's last known rules. The
 watcher's `errorCallback` still reports terminal watch failures. A running directory watcher outside a recognized Git
 repository has no Git ignore rules to refresh.
+
+### Coalescing events
+
+With `coalesceEvents: true`, a directory watcher drops the modifications that add nothing to an event that still waits
+to be delivered: a burst of writes to a file reaches `eventCallback` as one `MODIFIED` event, and a file created and
+then written to as its `CREATED` event alone. The event kept goes out in the same batch as the ones dropped would have,
+so a callback that reads the file sees what the last write left either way. Dropped events don't count towards
+`maxQueuedEvents`, so writes repeated faster than the thread takes them no longer fill the queue.
+
+An event waits from when the watcher queues it until it delivers the batch it is in, so it can stand for the writes
+of one `debounceMS` at most: a later write is reported in a later batch. The events are matched by path, compared as
+reported, and by `kind`:
+
+| Event | Event of the same path still waiting | Result |
+| --- | --- | --- |
+| `MODIFIED` | `CREATED` or `MODIFIED` of the same `kind` | Dropped |
+| `MODIFIED` | Of another `kind`, or none | Reported |
+| `CREATED`, `DELETED` or `RENAMED` | Any | Reported |
+
+A `CREATED`, `DELETED` or `RENAMED` event ends the matching with the events of its paths (both, for a rename) and of
+every path below them, whatever its `kind`, as a symlink to a directory is a `FILE`. A modification is thus never
+dropped for an event of another entry that had its path before, whether that entry was removed, renamed away,
+replaced, or moved with a directory above it. A creation followed by a removal is still reported as both: short-lived
+files, such as lock files, can be what an application watches for. Events are not reordered, so a modification
+dropped is reported where the event kept stands: before the events of other paths that came in between. A pause or a
+stop drops the events that wait, and the next modification of their paths is reported again.
 
 ## Watching a single file
 

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `coalesceEvents`, off by default: a directory watcher with it drops a `MODIFIED` event while an event of the same
+  path and kind, `CREATED` or `MODIFIED`, waits to be delivered. A burst of writes to a file reaches `eventCallback` as
+  one event, and the events dropped don't count towards `maxQueuedEvents`. A creation, removal or rename of the path,
+  or of a directory above it, ends that, so a modification is never dropped for an event of another file that had the
+  path before. A file created and removed is still reported as both. See "Coalescing events" in the README.
+
 ### Changed
 
 - On Linux, a write through a descriptor opened under a name that was then removed, or replaced by a file renamed over

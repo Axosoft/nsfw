@@ -48,6 +48,15 @@ exports.readDescriptors = function(read) {
 exports.countInotifyWatches = () => exports.readDescriptors(fd => fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))
   .reduce((count, info) => count + (info.match(/^inotify wd:/gm) || []).length, 0);
 
+// Slow overflow fixtures have one minute to fill the host's queue.
+exports.maxQueuedEventsOrSkip = test => {
+  const limit = Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events', 'utf8'));
+  assert.ok(Number.isInteger(limit) && limit > 0, 'Expected a positive inotify queue limit');
+  if (limit <= 50000) return limit;
+  test.skip('Host queue exceeds the size of the test workload');
+  return 0;
+};
+
 // Polls predicate() until it holds or timeout runs out, and returns whether it held.
 exports.eventually = async function(predicate, { timeout, interval = 25 }) {
   const deadline = Date.now() + timeout;

@@ -402,8 +402,6 @@ private:
     uint64_t marker;
   };
   std::map<int, RemovedWatch> mRemovedWatches;
-  // What the queue holds, see roomInQueue().
-  const int mMaxQueuedEvents;
   // Kept free in the queue for the events of other processes, when freeing watches.
   static constexpr int QUEUE_MARGIN = 1024;
   // Directories that couldn't be watched for lack of room (see InotifyNode::inotifyInit()), and ones a scan saw whose

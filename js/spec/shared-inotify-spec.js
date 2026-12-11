@@ -466,11 +466,14 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
       it(`captures private mode at the call that creates a ${file ? 'file' : 'directory'} watcher`, async function() {
         const target = file ? inRoot('entry') : root;
         if (file) await fsp.writeFile(target, '');
+        await watching(root);
         process.env.NSFW_LINUX_SHARED_INOTIFY = '0';
         const first = watching(target);
         delete process.env.NSFW_LINUX_SHARED_INOTIFY;
-        await Promise.all([first, watching(target)]);
+        const [privateWatcher] = await Promise.all([first, watching(target)]);
         assert.strictEqual(countInstances(), 2);
+        await privateWatcher.watch.stop();
+        assert.strictEqual(countInstances(), 1);
       });
     }
 

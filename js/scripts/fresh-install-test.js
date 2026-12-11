@@ -143,11 +143,20 @@ async function watch(expected, projectDir, watchDir) {
   const watcher = await nsfw(watchDir, events => onEvent(events), { debounceMS: 100 });
   await watcher.start();
   try {
-    await expectEvent(
-      event => event.action === nsfw.actions.CREATED && event.file === 'created.txt',
-      () => fs.writeFileSync(path.join(watchDir, 'created.txt'), 'nsfw'),
-      'creation'
-    );
+    const isCreation = event => event.action === nsfw.actions.CREATED && event.file === 'created.txt';
+    const seenByPeer = Promise.withResolvers();
+    const peer = await nsfw(watchDir, events => {
+      if (events.some(isCreation)) seenByPeer.resolve();
+    }, { debounceMS: 100 });
+    await peer.start();
+    try {
+      await Promise.all([
+        expectEvent(isCreation, () => fs.writeFileSync(path.join(watchDir, 'created.txt'), 'nsfw'), 'creation'),
+        withTimeout(seenByPeer.promise, 'the second watcher did not report the creation')
+      ]);
+    } finally {
+      await peer.stop();
+    }
     await expectEvent(
       event => event.action === nsfw.actions.MODIFIED && event.file === 'existing.txt',
       () => fs.appendFileSync(existingFile, ' changed'),

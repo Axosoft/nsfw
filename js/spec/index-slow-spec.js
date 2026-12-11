@@ -6,7 +6,7 @@ const path = require('path');
 
 const {
   DEBOUNCE, WORKDIR: workDir, after, afterEach, beforeEach, countInotifyWatches, eventually, it, mkdirp,
-  readDescriptors, remove, sleep
+  maxQueuedEventsOrSkip, readDescriptors, remove, sleep
 } = require('./common');
 
 const nsfw = require('../dist');
@@ -110,15 +110,6 @@ describe('Node Sentinel File Watcher (slow)', function() {
   // The slow build has test hooks in the Linux backend, triggered by files with these names in the watched directory.
   // FreeBSD builds the same backend on libinotify, which these hooks weren't written for and has no /proc limit.
   describe('inotify errors', { skip: process.platform !== 'linux' }, function() {
-    function maxQueuedEventsOrSkip(test) {
-      const maxQueuedEvents = Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events', 'utf8'));
-      if (!(maxQueuedEvents <= 50000)) {
-        // Too many files to create in a test run, and the hold file gives up after a minute.
-        test.skip();
-      }
-      return maxQueuedEvents;
-    }
-
     // The hold file pauses the event loop, so these events stay in the kernel queue. The loop may have read up to 8 KB
     // of them (a few hundred) along with the hold file, hence the margin.
     function overflowWhileHeld(maxQueuedEvents) {
@@ -128,8 +119,9 @@ describe('Node Sentinel File Watcher (slow)', function() {
       }
     }
 
-    it('reports a kernel event queue overflow and stops the watcher', async function() {
-      const maxQueuedEvents = maxQueuedEventsOrSkip(this);
+    it('reports a kernel event queue overflow and stops the watcher', async function(t) {
+      const maxQueuedEvents = maxQueuedEventsOrSkip(t);
+      if (!maxQueuedEvents) return;
       const { watch, errored } = await createWatcher();
       try {
         await watch.start();
@@ -148,8 +140,9 @@ describe('Node Sentinel File Watcher (slow)', function() {
       }
     });
 
-    it('reports a deleted root after a queue overflow', async function() {
-      const maxQueuedEvents = maxQueuedEventsOrSkip(this);
+    it('reports a deleted root after a queue overflow', async function(t) {
+      const maxQueuedEvents = maxQueuedEventsOrSkip(t);
+      if (!maxQueuedEvents) return;
       const { watch, errored } = await createWatcher();
       try {
         await watch.start();

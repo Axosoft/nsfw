@@ -184,7 +184,6 @@ InotifyTree::InotifyTree(InotifySubscription &subscription, std::string path,
   std::function<void()> errorRecorded, LinkFound linkFound):
   mErrorRecorded(std::move(errorRecorded)),
   mSubscription(subscription),
-  mMaxQueuedEvents(subscription.maxQueuedEvents()),
   mRoot(NULL),
   mFilter(std::move(filter)),
   mLinkFound(std::move(linkFound)) {
@@ -503,8 +502,8 @@ bool InotifyTree::recordFilterScanFailure(int error, const std::string &path) {
 // How many more events the queue takes, less a margin for other processes' events (a quarter of the queue at most, for
 // a small one): the queued bytes over the smallest event size count the queued ones at most.
 int InotifyTree::roomInQueue(size_t queuedBytes) {
-  int margin = std::min(QUEUE_MARGIN, mMaxQueuedEvents / 4);
-  const int capacity = mMaxQueuedEvents - margin;
+  const int limit = mSubscription.maxQueuedEvents();
+  const int capacity = limit - std::min(QUEUE_MARGIN, limit / 4);
   const size_t events = queuedBytes / sizeof(struct inotify_event);
   return events < static_cast<size_t>(capacity) ? capacity - static_cast<int>(events) : 0;
 }
@@ -515,7 +514,7 @@ int InotifyTree::roomInQueue(size_t queuedBytes) {
 // directories created at the limit doesn't fill it with the IN_IGNORED of a watch each, besides their own events.
 // Whether one was removed.
 bool InotifyTree::freeDroppedWatch() {
-  if (mDroppedWatches.empty() || roomInQueue(getQueuedBytes()) <= mMaxQueuedEvents / 2) {
+  if (mDroppedWatches.empty() || roomInQueue(getQueuedBytes()) <= mSubscription.maxQueuedEvents() / 2) {
     return false;
   }
   int wd = mDroppedWatches.begin()->first;

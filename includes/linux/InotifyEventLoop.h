@@ -59,7 +59,7 @@ private:
     bool isStarted;
     std::string name;
     int wd;
-    // When it is given up on, see InotifyEventLoop::giveUpOnExpiredRename(): a budget from its IN_MOVED_FROM, however
+    // When it is given up on, see InotifyEventLoop::settleExpiredRename(): a budget from its IN_MOVED_FROM, however
     // many reads come before its other half.
     std::chrono::steady_clock::time_point giveUpAt;
   };
@@ -68,7 +68,7 @@ private:
   bool handleBuffer(char *buffer, ssize_t bytesRead, int &eventsRead, WatchError &error);
   void abandonRename();
   int renameWait();
-  void giveUpOnExpiredRename();
+  bool settleExpiredRename(char *buffer);
   ssize_t readEvents(char *buffer, std::unique_lock<std::mutex> *loopLock = nullptr);
   void finishBatch(int eventsRead);
   bool waitForEvents(int timeout);

@@ -3,7 +3,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { describe } = require('node:test');
 const nsfw = require('../../dist');
-const { after, afterEach, barrier, before, it, mkdirp, waitForEvent, waitUntil } = require('../common');
+const {
+  after, afterEach, barrier, before, countInotifyWatches, it, maxQueuedEventsOrSkip, mkdirp, waitForEvent, waitUntil
+} = require('../common');
 const fixture = require('./fixture');
 
 describe('Shared inotify queues', { skip: process.platform !== 'linux' }, function() {
@@ -31,15 +33,6 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     await Promise.allSettled(watches.splice(0).map(watch => watch.stop()));
   });
 
-  function queueLimit(test) {
-    const limit = Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events', 'utf8'));
-    if (limit > 50000) {
-      test.skip('Host queue exceeds the size of the test workload');
-      return 0;
-    }
-    return limit;
-  }
-
   function createAndRemove(count) {
     const file = path.join(watchedPath, 'transient');
     for (let i = 0; i < count; ++i) {
@@ -49,7 +42,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
   }
 
   it('reports a kernel overflow to both current subscribers and admits a new watcher', async function(t) {
-    const limit = queueLimit(t);
+    const limit = maxQueuedEventsOrSkip(t);
     if (!limit) return;
     const active = await start(watchedPath);
     const quiet = await start(outsidePath);
@@ -74,6 +67,27 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     }
   });
 
+  it('starts on a disjoint root when a peer overflows before its first kernel watch is installed', async function(t) {
+    const limit = maxQueuedEventsOrSkip(t);
+    if (!limit) return;
+    const peer = await start(watchedPath);
+    const disjoint = path.join(outsidePath, 'nsfw-test-pause-before-add');
+    await mkdirp(disjoint);
+    const starting = start(disjoint);
+    const release = path.join(disjoint, 'release');
+    try {
+      await waitUntil(() => fs.existsSync(path.join(disjoint, 'waiting')), { message: 'No pending registration' });
+      createAndRemove(Math.ceil(limit / 2) + 1);
+    } finally {
+      fs.writeFileSync(release, '', { flag: 'wx' });
+    }
+    const late = await starting;
+    await waitUntil(() => peer.errors.length > 0);
+    assert.equal(peer.errors[0][1], 'events-lost');
+    await barrier(late.events, disjoint);
+    assert.deepEqual(late.errors, []);
+  });
+
   it('rejects a reload when a neighbouring subscription discovers a terminal hub read error', async function() {
     const quiet = await start(watchedPath, { respectGitignore: true });
     const peer = await start(outsidePath);
@@ -89,8 +103,8 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     assert.deepEqual(quiet.errors, peer.errors);
   });
 
-  it('overflows a stalled subscription while the other drains the shared instance', async function(t) {
-    const limit = queueLimit(t);
+  async function overflowStalledSubscription(t, failPeer) {
+    const limit = maxQueuedEventsOrSkip(t);
     if (!limit) return;
     const stalled = await start(watchedPath);
     const healthy = await start(outsidePath);
@@ -102,14 +116,28 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
         createAndRemove(perBurst);
         await barrier(healthy.events, outsidePath);
       }
+      if (failPeer) {
+        fs.writeFileSync(path.join(outsidePath, 'nsfw-test-fail-hub-read'), '');
+        await waitUntil(() => healthy.errors.length > 0);
+        assert.equal(healthy.errors[0][1], 'backend-error');
+        assert.equal(countInotifyWatches(), 0);
+        const fresh = await start(outsidePath);
+        await barrier(fresh.events, outsidePath);
+      }
     } finally {
       touch('nsfw-test-release-event-loop');
     }
     await waitUntil(() => stalled.errors.length > 0);
     assert.deepEqual(stalled.errors, [['Inotify event queue overflowed, events were lost', 'events-lost']]);
-    await barrier(healthy.events, outsidePath);
-    assert.deepEqual(healthy.errors, []);
-  });
+    if (!failPeer) {
+      await barrier(healthy.events, outsidePath);
+      assert.deepEqual(healthy.errors, []);
+    }
+  }
+  it('overflows a stalled subscription while the other drains the shared instance',
+    t => overflowStalledSubscription(t, false));
+  it('reports a queued overflow and releases the watches when a peer later sees a read failure',
+    t => overflowStalledSubscription(t, true));
 
   it('merges consecutive identical writes across kernel reads while a subscription is stalled', async function() {
     touch('busy');

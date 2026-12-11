@@ -43,6 +43,7 @@ public:
   // Once leave() released its watches.
   void unsubscribe(Subscriber subscriber);
   size_t subscribers() const { return mSubscriberCount; }
+  bool hasWatches(Subscriber subscriber) const { return !mStates[subscriber]->empty(); }
 #ifdef NSFW_TEST_SLOW_1
   bool hasSubscriber(Subscriber id) const { return id < mStates.size() && mStates[id]; }
 #endif

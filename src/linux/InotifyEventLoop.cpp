@@ -174,7 +174,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     // events that follow, so the tree may be missing directories and the watcher can't be trusted anymore. Check it
     // first, so it never completes a pending rename or reaches a handler.
     if (event->mask & (uint32_t)IN_Q_OVERFLOW) {
-      error = {"Inotify event queue overflowed, events were lost", WatchErrorReason::EVENTS_LOST};
+      error = INOTIFY_QUEUE_OVERFLOW;
       break;
     }
     // So did the queue JavaScript takes events from: the delivery thread reports it, and the run ends without the
@@ -330,15 +330,28 @@ int InotifyEventLoop::renameWait() {
   return left.count() <= 0 ? 0 : (int)std::chrono::ceil<std::chrono::milliseconds>(left).count();
 }
 
-// A move whose other half didn't come in time, see abandonRename(). Whichever thread finds it so, see work(). Not
-// while events are queued: its other half may be one of them, which the hub's thread hadn't moved to the subscription
-// when the wait ended, and the read that takes them pairs the move or gives it up.
-void InotifyEventLoop::giveUpOnExpiredRename() {
-  if (mRename.isStarted && std::chrono::steady_clock::now() >= mRename.giveUpAt &&
-    mInotifyService->mTree->getQueuedBytes() == 0) {
+// A peer's events can fill the last kernel read before the deadline. Handle the prefix already queued for this
+// subscription before settling the move (and before a drain lets a filter update take effect).
+bool InotifyEventLoop::settleExpiredRename(char *buffer) {
+  if (!mRename.isStarted || renameWait() > 0) return true;
+  const uint64_t original = mRename.position;
+  size_t pending;
+  WatchError error;
+  if (!mSubscription.queuedBytes(pending, error)) {
+    endRun(error);
+    return false;
+  }
+  for (size_t taken = 0; taken < pending && mRename.isStarted && mRename.position == original;) {
+    const ssize_t size = readEvents(buffer);
+    if (size < 0) return false;
+    if (size == 0) break;
+    taken += size;
+  }
+  if (mRename.isStarted && mRename.position == original) {
     abandonRename();
     finishBatch(0);
   }
+  return true;
 }
 
 bool InotifyEventLoop::drain() {
@@ -368,11 +381,11 @@ bool InotifyEventLoop::drain() {
   // The other half of a move pending at the end, which the kernel queues along with it, or else what is left of its
   // wait, see work().
   if (mRename.isStarted) {
-    if (waitForEvents(renameWait())) {
+    const uint64_t original = mRename.position;
+    while (mRename.isStarted && mRename.position == original && renameWait() > 0 && waitForEvents(renameWait())) {
       if (readEvents(buffer) < 0) return false;
-    } else {
-      giveUpOnExpiredRename();
     }
+    if (mRename.isStarted && mRename.position == original && !settleExpiredRename(buffer)) return false;
     // One still waiting, which that read may have started, is the loop's.
     if (mRename.isStarted) wake();
   }
@@ -450,7 +463,7 @@ void InotifyEventLoop::work() {
       if (renamePending) {
         auto lock = lockEventHandling();
         if (mEnded) break;
-        giveUpOnExpiredRename();
+        if (!settleExpiredRename(buffer)) break;
       }
       if (std::chrono::steady_clock::now() >= rootCheckAt && inotifyService->mTree->hasErrored()) break;
       continue;

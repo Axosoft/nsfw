@@ -468,7 +468,8 @@ don't fit: polling would have to keep a snapshot of every entry in memory and re
 which costs far more memory, CPU and disk access than the watches it replaces. Instead:
 
 - Exclude what you don't need to watch, such as `node_modules/`, build output or `.git`, with `excludedPatterns` or
-  `respectGitignore`. A directory excluded by all watchers uses no watch.
+  `respectGitignore`. Descendants excluded by all watchers use no watches. An excluded subscription root keeps
+  its watch so the watcher can detect when the root moves or disappears.
 - Raise the limit. Check it with `sysctl fs.inotify.max_user_watches`, raise it until the next reboot with
   `sudo sysctl fs.inotify.max_user_watches=524288`, and keep it with a file in `/etc/sysctl.d/`, for example
   `echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/90-inotify.conf`. Each watch takes about 1 KB of
@@ -517,6 +518,8 @@ the install script to be allowed to run. To compile it on a supported platform a
 The FreeBSD x64 binary uses the base system's inotify. CI builds it on FreeBSD 14.5 and checks the same npm
 tarball on FreeBSD 14.5 and 15.1 without a compiler on `PATH` or the external `libinotify` package. On FreeBSD
 14.4 and earlier, install `libinotify` with `pkg install libinotify` and build from source using the command above.
+The native FreeBSD backend shares registrations as on Linux. Builds using `libinotify` keep an instance per
+watcher because that library can retain older events after it acknowledges a new registration.
 
 ### Custom binary location
 nsfw loads its addon the first time `nsfw()` is called, not when it is imported, from `build/Release` or `prebuilds/`

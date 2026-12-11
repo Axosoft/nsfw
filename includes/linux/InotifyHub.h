@@ -20,6 +20,10 @@
 
 class InotifySubscription;
 
+inline const WatchError INOTIFY_QUEUE_OVERFLOW = {
+  "Inotify event queue overflowed, events were lost", WatchErrorReason::EVENTS_LOST
+};
+
 // An inotify instance for the subscriptions that watch through it: each directory has one kernel watch, whichever of
 // them watch it, and each event read goes to the ones it is for, see InotifyDispatch.
 //
@@ -41,11 +45,16 @@ private:
   InotifyHub();
   bool startThread();
   void work();
+  struct RegistrationBoundary {
+    int descriptor;
+    bool invalidated = false;
+  };
   // A normal reader takes one batch. A membership change or exact byte-position query also takes the finite
   // prefix that was ready on entry, before changing which subscriptions own those events.
-  void pump(bool snapshot = true);
-  ssize_t readBatch();
+  void pump(bool snapshot = true, RegistrationBoundary *boundary = nullptr);
+  ssize_t readBatch(RegistrationBoundary *boundary);
   void fail(int error);
+  int maxQueuedEvents() const;
   void removeKernelWatch(int descriptor);
   // The instance, for a thread to wait for events on; -1 for none, which poll() skips.
   int kernelDescriptor();
@@ -58,8 +67,8 @@ private:
   FileDescriptor mKernel;
   // Has the thread look again at what it waits for, and stop.
   FileDescriptor mWake;
-  // fs.inotify.max_queued_events, read once: what the kernel's queue holds, and each subscription's.
-  int mMaxQueuedEvents;
+  // Linux sets the capacity at instance creation. Native FreeBSD also applies subsequent sysctl changes.
+  const int mInitialQueueLimit;
   int mQueueLimit;
   bool mMergeEvents;
   // Started with the second subscription.
@@ -118,7 +127,7 @@ public:
   int instanceDescriptor();
   // Waits for read() to have something to return, for at most timeout milliseconds: whether it has.
   bool waitReadable(int timeout);
-  int maxQueuedEvents() const { return mHub->mMaxQueuedEvents; }
+  int maxQueuedEvents() const { return mHub->maxQueuedEvents(); }
 
 #ifdef NSFW_TEST_SLOW_1
   // Has the next reads fail with EBADF.

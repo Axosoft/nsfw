@@ -4,7 +4,6 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
-const vm = require('vm');
 const { after, afterEach, before, beforeEach, it, remove, waitUntil } = require('./common');
 
 const nsfw = require('../dist');
@@ -185,16 +184,13 @@ describe('Native binding', function() {
     }
   });
 
-  // Runs index.js as if it were installed in root.
+  // Give each installation its own module cache and native search root.
   function loadFrom(root) {
-    const module = { exports: {} };
-    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/index.js'), 'utf8'), {
-      module,
-      __dirname: path.join(root, 'js', 'dist'),
-      process,
-      require
-    });
-    return module.exports;
+    const dist = path.join(root, 'js', 'dist');
+    fs.cpSync(path.join(repoRoot, 'js', 'dist'), dist, { recursive: true });
+    fs.cpSync(path.dirname(require.resolve('node-gyp-build/package.json')),
+      path.join(root, 'node_modules', 'node-gyp-build'), { recursive: true });
+    return require(dist);
   }
 
   it('can be imported where it cannot find its addon', async function() {

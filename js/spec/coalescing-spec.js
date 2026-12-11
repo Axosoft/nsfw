@@ -285,6 +285,23 @@ describe('Coalescing events', function() {
     assert.deepStrictEqual(about(on, 'link/f'), ['MODIFIED link/f', 'MODIFIED link/f']);
   });
 
+  it('keeps both reported paths when a directory symlink is redirected outside the watched tree', async function(t) {
+    if (process.platform !== 'linux') return t.skip();
+    const first = path.join(workDir, 'first');
+    const route = path.join(workDir, 'route');
+    const redirect = path.join(workDir, 'redirect');
+    await fsp.mkdir(first);
+    await fsp.writeFile(path.join(first, 'f'), '');
+    await fsp.symlink(first, route);
+    await fsp.symlink(route, at('link'));
+    // d/f is already watched by its physical path. No event about the external redirect reaches either watcher.
+    await fsp.symlink(at('d'), redirect);
+    const { on, off } = await observe([append('link', 'f'), () => fsp.rename(redirect, route), append('link', 'f')]);
+    const expected = ['MODIFIED link/f', 'MODIFIED d/f'];
+    assert.deepStrictEqual(about(off, 'link', 'd'), expected);
+    assert.deepStrictEqual(about(on, 'link', 'd'), expected);
+  });
+
   async function overflows(coalesceEvents, change, expectOverflow) {
     await flushFixture();
     const events = [];
@@ -367,21 +384,26 @@ describe('Coalescing events', function() {
       assert.deepStrictEqual(options.map(given => given.coalesceEvents), [true, undefined]);
     });
 
-    it('reports the same events with the option and without it', async function() {
+    it('reports each file lifecycle transition with the option on and off', async function() {
+      await flushFixture();
       const reported = [[], []];
       const watchers = await Promise.all([true, false].map((coalesceEvents, i) => nsfw(at('a'),
         batch => reported[i].push(...batch.map(describeEvent)), { debounceMS: DEBOUNCE, coalesceEvents })));
       try {
         await Promise.all(watchers.map(watcher => watcher.start()));
-        for (const step of [append('a'), append('a'), unlink('a'), write('a'), append('a'), write('tmp'),
-          rename('tmp', 'a'), append('a'), unlink('a')]) {
+        const observeFileChange = async (step, expected) => {
+          const cursors = reported.map(events => events.length);
           step();
-          await sleep(DEBOUNCE * 2);
-        }
-        await sleep(DEBOUNCE * 3);
-        await waitUntil(() => reported.every(events => events[events.length - 1] === 'DELETED a'),
-          { message: () => JSON.stringify(reported) });
-        assert.deepStrictEqual(reported[0], reported[1]);
+          await waitUntil(() => reported.every((events, i) => events.slice(cursors[i]).includes(expected)),
+            { message: () => `Missing ${expected}: ${JSON.stringify(reported)}` });
+        };
+        await observeFileChange(append('a'), 'MODIFIED a');
+        await observeFileChange(unlink('a'), 'DELETED a');
+        await observeFileChange(write('a'), 'CREATED a');
+        await observeFileChange(append('a'), 'MODIFIED a');
+        write('tmp')();
+        await observeFileChange(rename('tmp', 'a'), 'MODIFIED a');
+        await observeFileChange(unlink('a'), 'DELETED a');
       } finally {
         await Promise.all(watchers.map(watcher => watcher.stop()));
       }

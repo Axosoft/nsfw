@@ -27,6 +27,9 @@
 - On Linux, overlapping watchers in a process share one inotify instance and one kernel watch per covered
   directory, including across Node worker threads. Each watcher retains its own filters, paths and delivery queue.
   Set `NSFW_LINUX_SHARED_INOTIFY=0` before creating a watcher to give it a private instance.
+- On Linux, each watcher wakes its event loop with an eventfd instead of a pipe, which takes one file descriptor fewer
+  and about 1 KB less kernel memory. A watcher now holds two descriptors instead of three. Watchers share the hub's
+  inotify instance and eventfd, unless `NSFW_LINUX_SHARED_INOTIFY=0` gives each its own.
 
 ## 3.5.2
 

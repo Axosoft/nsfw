@@ -1,6 +1,7 @@
 #ifndef INOTIFY_EVENT_LOOP_H
 #define INOTIFY_EVENT_LOOP_H
 
+#include "EventFd.h"
 #include "InotifyHub.h"
 #include "InotifyService.h"
 #include "InotifyTree.h"
@@ -88,8 +89,8 @@ private:
   pthread_t mEventLoop;
   std::mutex mMutex;
   SingleshotSemaphore mLoopingSemaphore;
-  // Only the constructor writes it. The destructor joins the thread whenever it was created.
-  int mWakePipe[2] = { -1, -1 };
+  // Closed after the destructor joins the thread.
+  EventFd mWake;
   bool mStarted = false;
   // With event handling locked: a move whose IN_MOVED_TO hasn't been read yet, and whether the run ended.
   InotifyRenameEvent mRename = {};

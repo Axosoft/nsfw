@@ -325,12 +325,12 @@ void PathFilter::refresh(CachedRules &cached, const std::string &file, bool igno
 // stays. Rules a decision the tree still holds used are never dropped, only made stale or moved along, see
 // entryMoved(); forget() drops them only once nothing below is watched. A first read that fails stands for no rules
 // (or, for the tree, for ignoring every directory below) until a retry.
-const PathFilter::CachedRules &PathFilter::rulesOf(const std::string &directory) {
+const PathFilter::CachedRules &PathFilter::rulesOf(const std::string &directory, bool absent) {
   const std::string key = keyOf(directory);
   auto found = mDirectoryRules.find(key);
   if (found == mDirectoryRules.end()) {
     Rules rules;
-    const bool failed = readRules(ignoreFileOf(directory), rules, true) == ReadResult::FAILED;
+    const bool failed = !absent && readRules(ignoreFileOf(directory), rules, true) == ReadResult::FAILED;
     mFailedReads = mFailedReads || failed;
     // Read for the first time: nothing applied other rules here.
     Rules applied = mTracksApplied ? rules : Rules();
@@ -442,10 +442,11 @@ bool PathFilter::isIgnoredByGit(const std::string &relative, bool isDirectory, b
   // A .gitignore closer to the path takes precedence over the ones above it.
   size_t slash = path.rfind('/');
   DirectoryState *directory = &directoryOf(slash == std::string::npos ? "" : path.substr(0, slash));
-  for (;;) {
+  for (bool first = true;; first = false) {
     const bool top = slash == std::string::npos;
     if (directory->rules == NULL || directory->rules->stale) {
-      directory->rules = &rulesOf(top ? "" : path.substr(0, slash));
+      // The first one is the directory whose listing isChildIgnored() was told about.
+      directory->rules = &rulesOf(top ? "" : path.substr(0, slash), mParentLacksIgnoreFile && first);
     }
     const CachedRules &cached = *directory->rules;
     if (conservative && cached.failed && !cached.everRead) {
@@ -670,7 +671,8 @@ bool PathFilter::judge(const std::string &directory, const std::string &name, Ki
   return result;
 }
 
-bool PathFilter::isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory) {
+bool PathFilter::isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory,
+  bool parentLacksIgnoreFile) {
   std::string path;
   if (!mActive || !toEntry(directory, name, path)) {
     return false;
@@ -683,6 +685,12 @@ bool PathFilter::isChildIgnored(const std::string &directory, const std::string 
       return true;
     }
   }
+  // Only for this question, however it ends.
+  struct ParentHint {
+    bool &lacksIgnoreFile;
+    ~ParentHint() { lacksIgnoreFile = false; }
+  } hint { mParentLacksIgnoreFile };
+  mParentLacksIgnoreFile = parentLacksIgnoreFile;
   return isIgnoredBelowWatched(path, isDirectory, true);
 }
 

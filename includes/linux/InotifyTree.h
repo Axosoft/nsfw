@@ -475,6 +475,17 @@ private:
       }
     }
   };
+  // The node whose scan is creating its children, when its listing named no .gitignore: the filter needn't open one to
+  // judge them, see InotifyNode::scan(). Set for the scope of that scan, and the outer one's again after it.
+  InotifyNode *mListedWithoutIgnoreFile = nullptr;
+  struct ListingWithoutIgnoreFile {
+    InotifyTree *tree;
+    InotifyNode *outer;
+    ListingWithoutIgnoreFile(InotifyTree *tree, InotifyNode *node): tree(tree), outer(tree->mListedWithoutIgnoreFile) {
+      tree->mListedWithoutIgnoreFile = node;
+    }
+    ~ListingWithoutIgnoreFile() { tree->mListedWithoutIgnoreFile = outer; }
+  };
   // What getdents64 reads into, for every listing of an outermost creation, see readDirectory().
   std::unique_ptr<char[]> mListingBuffer;
   static constexpr size_t LISTING_BUFFER_SIZE = 32768;

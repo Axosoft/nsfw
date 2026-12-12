@@ -1,9 +1,10 @@
 const { describe } = require('node:test');
 const assert = require('assert');
+const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const nsfw = require('../../dist');
-const { eventually, it, mkdirp, remove } = require('../common');
+const { eventually, it, mkdirp, remove, waitUntil } = require('../common');
 const fixture = require('./fixture');
 
 describe('inotify scans (slow)', { skip: process.platform !== 'linux' }, function() {
@@ -350,4 +351,41 @@ describe('inotify scans (slow)', { skip: process.platform !== 'linux' }, functio
         assert.strictEqual(created.length, 2, JSON.stringify(events.filter(event => event.directory === movedPath)));
       });
     });
+
+  it('drops a directory that a .gitignore created after its parent was listed ignores', async function() {
+    const parent = path.join(watchedPath, 'parent');
+    const hold = watchedPath + '.nsfw-test-scan-listed-parent';
+    await mkdirp(path.join(watchedPath, '.git'));
+    await mkdirp(path.join(parent, 'child'));
+    await mkdirp(path.join(parent, 'kept'));
+    await fsp.writeFile(hold, '');
+    const events = [];
+    const watcher = await nsfw(watchedPath, batch => events.push(...batch),
+      { debounceMS: 100, respectGitignore: true });
+    try {
+      const started = watcher.start();
+      await waitUntil(() => fs.existsSync(hold + '.ready'), { message: 'The parent was never listed' });
+      // The listing named no .gitignore, which the scan then doesn't open: the creation's event has it read.
+      await fsp.writeFile(path.join(parent, '.gitignore'), 'child/\n');
+      await remove(hold);
+      await started;
+
+      await expectWatched(events, ['parent', 'kept']);
+      // Watched until the new rules are applied, which drops it.
+      let probes = 0;
+      await waitUntil(async () => {
+        await fsp.writeFile(path.join(parent, 'child', `probe-${probes++}.file`), 'Ignored');
+        await barrier(events);
+        const reported = events.some(event => event.directory === path.join(parent, 'child'));
+        events.length = 0;
+        return !reported;
+      }, { interval: 100, message: 'The ignored directory stayed watched' });
+      await fsp.writeFile(path.join(parent, 'child', 'late.file'), 'Ignored');
+      await barrier(events);
+      assert.ok(!events.some(event => event.directory === path.join(parent, 'child')), JSON.stringify(events));
+    } finally {
+      await remove(hold);
+      await watcher.stop();
+    }
+  });
 });

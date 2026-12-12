@@ -6089,6 +6089,25 @@ describe('Node Sentinel File Watcher', function() {
         }, inPath, { respectGitignore: true });
       });
 
+      it('reads the ignore file of a directory it reaches through a symlink', async function(t) {
+        // Only Linux follows the symlink. It lists such a directory by name, not through a descriptor.
+        if (process.platform !== 'linux') return t.skip();
+        await makeRepository('');
+        const target = path.join(workDir, 'linked target');
+        await mkdirp(path.join(target, 'ignored'));
+        await fsp.writeFile(path.join(target, '.gitignore'), 'ignored/\n');
+        const link = path.join(inPath, 'link');
+        await fsp.symlink(target, link);
+        try {
+          await withWatchers(inPath, [], async ({ actual, excluded }) => {
+            await expectReported(actual, link);
+            await exerciseExcludedFile(path.join(link, 'ignored', 'inside.file'), excluded);
+          }, inPath, { respectGitignore: true });
+        } finally {
+          await remove(target);
+        }
+      });
+
       it('reloads root and nested ignore files and watches the included descendants immediately', async function() {
         await makeRepository('root-pruned/\n');
         const rootPruned = path.join(inPath, 'root-pruned');

@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #endif
 #include <climits>
 #include <cstddef>
@@ -26,6 +27,8 @@ struct DirectoryListing {
   // From a descriptor: each entry's d_type followed by its name and a NUL, and the names in their sorted order.
   std::vector<char> read;
   std::vector<const char *> names;
+  // Whether it named a .gitignore, when the scan asked.
+  bool namesIgnoreFile = false;
 
   DirectoryListing() = default;
   DirectoryListing(const DirectoryListing &) = delete;
@@ -44,6 +47,41 @@ struct DirectoryListing {
   }
 };
 
+// Whether path is still on device, and a listing on that filesystem names every entry a lookup finds, and inotify
+// reports every change made through it. Not so for a network or FUSE filesystem, which may list from a cache and doesn't report
+// another machine's changes, nor for an overlay, whose layers may be either, nor for zfs, which may match names by
+// Unicode normalization. Both from one descriptor, so they are of the same directory.
+bool listsWhatLookupsFind(const std::string &path, dev_t device) {
+#ifdef __linux__
+  const int descriptor = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (descriptor == -1) return false;
+  struct stat file;
+  struct statfs filesystem;
+  const bool known = fstat(descriptor, &file) == 0 && file.st_dev == device && fstatfs(descriptor, &filesystem) == 0;
+  close(descriptor);
+  if (!known) return false;
+  switch (static_cast<uint32_t>(filesystem.f_type)) {
+    case 0xEF53u:     // ext2, ext3, ext4
+    case 0x58465342u: // xfs
+    case 0x9123683Eu: // btrfs
+    case 0xF2F52010u: // f2fs
+    case 0x01021994u: // tmpfs
+    case 0x858458F6u: // ramfs
+    case 0xCA451A4Eu: // bcachefs
+      return true;
+    default:
+      return false;
+  }
+#else
+  (void)path;
+  (void)device;
+  return false;
+#endif
+}
+
+// Set by the noting filters below: whether the last scandir() on this thread listed a .gitignore.
+thread_local bool scandirNamedIgnoreFile = false;
+
 bool isChildName(const char *name) {
   return std::strcmp(name, ".") != 0 && std::strcmp(name, "..") != 0;
 }
@@ -58,6 +96,11 @@ int isChildEntry(const dirent *entry) {
 
 int mayBeDirectory(const dirent *entry) {
   return mayBeDirectoryType(entry->d_type) && isChildName(entry->d_name);
+}
+
+template <int (*Filter)(const dirent *)> int notingIgnoreFile(const dirent *entry) {
+  if (filterpaths::isIgnoreFileName(entry->d_name)) scandirNamedIgnoreFile = true;
+  return Filter(entry);
 }
 
 #ifdef __linux__
@@ -76,7 +119,9 @@ int compareNames(const void *a, const void *b) {
 }
 
 // Calls take(name, type) for each record in what getdents64 read that scandir() would list with that filter.
-template <typename Take> void forEachListed(const char *buffer, long length, bool listsFiles, const Take &take) {
+// namesIgnoreFile, if given: set if a record is a .gitignore.
+template <typename Take> void forEachListed(const char *buffer, long length, bool listsFiles, bool *namesIgnoreFile,
+  const Take &take) {
   for (long offset = 0; offset < length;) {
     const LinuxDirent64 *record = reinterpret_cast<const LinuxDirent64 *>(buffer + offset);
     const char *name = buffer + offset + offsetof(LinuxDirent64, d_name);
@@ -85,6 +130,7 @@ template <typename Take> void forEachListed(const char *buffer, long length, boo
     // glibc's readdir() skips these, musl's doesn't.
     if (record->d_ino == 0) continue;
 #endif
+    if (namesIgnoreFile != nullptr && filterpaths::isIgnoreFileName(name)) *namesIgnoreFile = true;
     if (isChildName(name) && (listsFiles || mayBeDirectoryType(record->d_type))) {
       take(name, record->d_type);
     }
@@ -94,8 +140,9 @@ template <typename Take> void forEachListed(const char *buffer, long length, boo
 // What scandir(path, listsFiles ? isChildEntry : mayBeDirectory, alphasort) lists, read from the directory open at
 // descriptor: the entries readdir() returns, in its order, sorted by the same qsort() on pointers, which places the
 // ones strcoll() finds equal as scandir() does. Without opendir()'s allocations, and with one buffer for a whole
-// creation. The count, or -1 with errno set.
-int readDirectory(int descriptor, char *buffer, size_t size, bool listsFiles, DirectoryListing &listing) {
+// creation. The count, or -1 with errno set. notesIgnoreFile: sets listing.namesIgnoreFile.
+int readDirectory(int descriptor, char *buffer, size_t size, bool listsFiles, bool notesIgnoreFile,
+  DirectoryListing &listing) {
   size_t count = 0;
   for (;;) {
     const long length = syscall(SYS_getdents64, descriptor, buffer, size);
@@ -110,7 +157,8 @@ int readDirectory(int descriptor, char *buffer, size_t size, bool listsFiles, Di
     // listing of nearly any directory, then at least doubled, so a listing of many batches is copied a linear number
     // of times.
     size_t bytes = 0;
-    forEachListed(buffer, length, listsFiles, [&bytes, &count](const char *name, unsigned char) {
+    bool *namesIgnoreFile = notesIgnoreFile ? &listing.namesIgnoreFile : nullptr;
+    forEachListed(buffer, length, listsFiles, namesIgnoreFile, [&bytes, &count](const char *name, unsigned char) {
       bytes += std::strlen(name) + 2;
       ++count;
     });
@@ -118,7 +166,7 @@ int readDirectory(int descriptor, char *buffer, size_t size, bool listsFiles, Di
     if (needed > listing.read.capacity()) {
       listing.read.reserve(listing.read.empty() ? needed : std::max(needed, 2 * listing.read.capacity()));
     }
-    forEachListed(buffer, length, listsFiles, [&listing](const char *name, unsigned char type) {
+    forEachListed(buffer, length, listsFiles, nullptr, [&listing](const char *name, unsigned char type) {
       listing.read.push_back(static_cast<char>(type));
       listing.read.insert(listing.read.end(), name, name + std::strlen(name) + 1);
     });
@@ -210,6 +258,7 @@ InotifyTree::InotifyTree(InotifySubscription &subscription, std::string path,
     return;
   }
   mWatchedDirectory = { file.st_dev, file.st_ino };
+  mListsWhatLookupsFind = listsWhatLookupsFind(mWatchedPath, mWatchedDirectory.first);
   setExcludedPaths(excludedPaths);
 
   auto root = std::make_unique<InotifyNode>(this, nullptr, watchName, mWatchedDirectory, true);
@@ -2162,7 +2211,7 @@ InotifyTree::Rejected InotifyTree::exclusionOfChild(InotifyNode *parent, const s
   // Only asked about directories, below a parent that is watched, so not ignored.
   if (askFilter && mFilter->isActive()) {
     const std::string parentPath = parent->getFullPath();
-    if (mFilter->isChildIgnored(parentPath, name, true)) {
+    if (mFilter->isChildIgnored(parentPath, name, true, parent == mListedWithoutIgnoreFile)) {
       if (physicalPatternExclusion != nullptr) ignoresPhysicalChild(parent, name, link, physicalPatternExclusion);
       return Rejected::BY_FILTER;
     }
@@ -3174,27 +3223,35 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   // Only reporting or replacing a previously rejected symlink needs ordinary files. Filtering in scandir keeps
   // those entries out of its allocations and its locale-ordered sort.
   const bool listsFiles = (emitCreatedEvent && reportEntry) || mTree->mRejectedLinks.count(this) > 0;
+  // To judge its children, the filter needn't open a .gitignore the listing doesn't name, where the listing can be
+  // trusted: on the watched path's filesystem, when that is a local one.
+  const bool notesIgnoreFile = mTree->mFilter->respectsGitignore() && mTree->mListsWhatLookupsFind &&
+    mDevice == mTree->mWatchedDirectory.first;
   DirectoryListing listing;
 #ifdef __linux__
   if (opened != nullptr && opened->descriptor != -1) {
     listing.countOrError = readDirectory(opened->descriptor, mTree->listingBuffer(), LISTING_BUFFER_SIZE, listsFiles,
-      listing);
+      notesIgnoreFile, listing);
     const int error = errno;
     opened->close();
     errno = error;
   } else
 #endif
   {
-    listing.countOrError = scandir(fullPath.c_str(), &listing.entries, listsFiles ? isChildEntry : mayBeDirectory,
-      alphasort);
+    scandirNamedIgnoreFile = false;
+    int (*filter)(const dirent *) = listsFiles ? isChildEntry : mayBeDirectory;
+    if (notesIgnoreFile) filter = listsFiles ? notingIgnoreFile<isChildEntry> : notingIgnoreFile<mayBeDirectory>;
+    listing.countOrError = scandir(fullPath.c_str(), &listing.entries, filter, alphasort);
+    listing.namesIgnoreFile = scandirNamedIgnoreFile;
   }
   if (listing.countOrError < 0) {
     if (mTree->recordFilterScanFailure(errno, fullPath)) mTree->mUnscannedRestorations.insert(this);
     return false;
   }
 #ifdef NSFW_TEST_SLOW_1
-  if (mTree->mCheckingFilterReload) {
-    const std::string hold = mTree->mWatchedPath + ".nsfw-test-listed-" + mName;
+  {
+    const std::string hold = mTree->mWatchedPath +
+      (mTree->mCheckingFilterReload ? ".nsfw-test-listed-" : ".nsfw-test-scan-listed-") + mName;
     if (signalTestHold(hold)) {
       for (int i = 0; i < 3000 && access(hold.c_str(), F_OK) == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -3203,6 +3260,9 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   }
 #endif
   mTree->mUnscannedRestorations.erase(this);
+  // Its watch came before the listing: a .gitignore created since queues an event that has it read.
+  InotifyTree::ListingWithoutIgnoreFile listedWithoutIgnoreFile(mTree,
+    notesIgnoreFile && !listing.namesIgnoreFile ? this : nullptr);
 
   uint64_t reportedUntil = 0;
   if (emitCreatedEvent && reportEntry && listing.countOrError > 0 && mWatchDescriptorInitialized &&

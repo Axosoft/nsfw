@@ -93,7 +93,9 @@ public:
   void forgetSeenKinds();
 
   // Whether name in directory is ignored, for a caller that knows directory isn't.
-  bool isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory);
+  // parentLacksIgnoreFile: directory's listing, taken after its watch, named no .gitignore, so a first read is skipped.
+  bool isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory,
+    bool parentLacksIgnoreFile = false);
 
   // Takes a change of name in directory into account: an ignore file is read again, which bumps the generation if its
   // rules changed. replaced: the entry was created, removed or moved, so the rules read below its path are read again
@@ -235,7 +237,7 @@ private:
     const std::string &toName);
   bool isIgnoredBelowWatched(const std::string &relative, bool isDirectory, bool tree = false);
   bool isIgnoredBy(const std::string &relative, bool isDirectory, bool applied, bool conservative);
-  const CachedRules &rulesOf(const std::string &directory);
+  const CachedRules &rulesOf(const std::string &directory, bool absent = false);
   std::string ignoreFileOf(const std::string &directory) const;
   void loadRepository(const GitignoreConfig &config);
   bool refreshReads(bool all);
@@ -275,6 +277,8 @@ private:
   // The rules of the .gitignore in each directory read, by the key of its path relative to mBase ("" for mBase
   // itself), empty for one without. Ordered, so a directory's entries and the ones below it are a range.
   std::map<std::string, CachedRules> mDirectoryRules;
+  // For the duration of isChildIgnored(): the parent's .gitignore needn't be read the first time, see rulesOf().
+  bool mParentLacksIgnoreFile = false;
   // What the paths only rules for directories match were when last seen, by their keys, for when they are gone, see
   // judge(). Dropped and moved along with the rules below them, see dropBelow() and moveBelow(), and looked up again
   // once the patterns tell their kinds apart again, see setPatterns().

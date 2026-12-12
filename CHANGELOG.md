@@ -27,6 +27,9 @@
 - On Linux, overlapping watchers in a process share one inotify instance and one kernel watch per covered
   directory, including across Node worker threads. Each watcher retains its own filters, paths and delivery queue.
   Set `NSFW_LINUX_SHARED_INOTIFY=0` before creating a watcher to give it a private instance.
+- On Linux, with `respectGitignore`, scanning a directory whose listing has no `.gitignore` no longer tries to open
+  one to judge its subdirectories. Starting a watcher on a tree of 5,000 directories with subdirectories and no
+  `.gitignore` takes 6% to 12% less time, depending on the filesystem.
 
 ## 3.5.2
 

@@ -27,6 +27,9 @@
 - On Linux, overlapping watchers in a process share one inotify instance and one kernel watch per covered
   directory, including across Node worker threads. Each watcher retains its own filters, paths and delivery queue.
   Set `NSFW_LINUX_SHARED_INOTIFY=0` before creating a watcher to give it a private instance.
+- On Linux, the watched directory and the directories reached through symbolic links are checked and listed through
+  one descriptor, as other directories already were, instead of being looked up by path again and listed with
+  `scandir()`. Starting a watcher on a tree of 4,000 symbolic links to directories takes about 7% less time.
 
 ## 3.5.2
 

@@ -9,7 +9,9 @@ on:
 
 name: Run Tests
 
-# actions: read lets the test jobs list the run's artifacts, to wait for their platform's binary.
+# actions: read lets the test jobs list the run's artifacts, to wait for their platform's binary. They download it with
+# github-token and run-id, through the same API: without them download-artifact looks it up in a listing that can
+# miss it for a few seconds after wait-for-artifact.js saw it.
 permissions:
   contents: read
   actions: read
@@ -330,6 +332,8 @@ jobs:
         with:
           name: prebuilds-linux-${{ matrix.arch }}-glibc
           path: prebuilds
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
 
       - name: Run tests
         id: tests
@@ -435,6 +439,8 @@ jobs:
         with:
           name: prebuilds-linux-${{ matrix.arch }}-musl
           path: prebuilds
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
 
       - name: Run tests
         id: tests
@@ -496,6 +502,8 @@ jobs:
         with:
           name: prebuilds-darwin-${{ matrix.arch }}
           path: prebuilds
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
 
       # Runs even when the slow suite failed, so both results show.
       - name: Run the normal suite
@@ -559,6 +567,8 @@ jobs:
         with:
           name: prebuilds-win32-${{ matrix.arch }}
           path: prebuilds
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
 
       # Runs even when the faults suite failed, so both results show.
       - name: Run the normal suite

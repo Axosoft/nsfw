@@ -130,6 +130,28 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
     noErrors(...watchers);
   });
 
+  it('takes two eventfds for each watcher, and lets its reader sleep once woken', async function() {
+    const kinds = () => readDescriptors(fd => fs.readlinkSync(`/proc/self/fd/${fd}`).replace(/:\[\d+\]$/, ''))
+      .reduce((counts, kind) => counts.set(kind, (counts.get(kind) || 0) + 1), new Map());
+    const before = kinds();
+    const added = kind => (kinds().get(kind) || 0) - (before.get(kind) || 0);
+    const [ofTree] = await watchingBoth(false, { respectGitignore: true });
+    // The instance and the wakeup of the hub they share, and each watcher's readiness and the wakeup of its reader.
+    assert.strictEqual(added('anon_inode:inotify'), 1);
+    assert.strictEqual(added('anon_inode:[eventfd]'), 5);
+    assert.strictEqual(added('pipe'), 0);
+
+    // A reload wakes the reader. Without the wakeup, each one would wait for the reader's next check, once a second.
+    const reloading = Date.now();
+    for (let reload = 0; reload < 5; reload++) await ofTree.watch.reloadGitignore();
+    assert.ok(Date.now() - reloading < 2000, `5 reloads took ${Date.now() - reloading} ms`);
+    // The reader takes the wakeup instead of polling it again and again.
+    const used = process.cpuUsage();
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const { user, system } = process.cpuUsage(used);
+    assert.ok(user + system < 500000, `${(user + system) / 1000} ms of CPU in an idle second`);
+  });
+
   it('adds IN_MOVE_SELF to a descendant when another subscription makes it a root', async function() {
     const rootMoveWatches = () => readDescriptors(fd => fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))
       .flatMap(info => [...info.matchAll(/^inotify wd:.*? mask:([\da-f]+)/gm)])

@@ -2,7 +2,6 @@
 
 #include <poll.h>
 #include <pthread.h>
-#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #ifdef NSFW_FREEBSD_SYSTEM_INOTIFY
 #include <sys/sysctl.h>
@@ -82,23 +81,6 @@ bool mergeEvents() {
 #endif
 }
 
-// An eventfd is readable from a write until the next read.
-void signalEvent(int descriptor) {
-  const uint64_t one = 1;
-  ssize_t written;
-  do {
-    written = write(descriptor, &one, sizeof(one));
-  } while (written == -1 && errno == EINTR);
-}
-
-void clearEvent(int descriptor) {
-  uint64_t count;
-  ssize_t taken;
-  do {
-    taken = read(descriptor, &count, sizeof(count));
-  } while (taken == -1 && errno == EINTR);
-}
-
 int pendingBytes(int descriptor) {
 #ifdef NSFW_TEST_SLOW_1
   if (access("nsfw-test-deny-fionread", F_OK) == 0) {
@@ -138,7 +120,6 @@ void pauseTestRegistration(const char *path, const char *fixture) {
 InotifyHub::InotifyHub():
   // Non-blocking: a read tells when nothing is queued, see pump().
   mKernel(inotify_init1(IN_CLOEXEC | IN_NONBLOCK)),
-  mWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
   mInitialQueueLimit(readMaxQueuedEvents()),
   mQueueLimit(mInitialQueueLimit),
   mMergeEvents(mergeEvents()),
@@ -170,7 +151,7 @@ InotifyHub::~InotifyHub() {
     std::lock_guard<std::mutex> lock(mMutex);
     mStopping = true;
   }
-  signalEvent(mWake.get());
+  mWake.signal();
   mThread.join();
 }
 
@@ -197,7 +178,7 @@ void InotifyHub::work() {
       break;
     }
     if (ready > 0 && inputs[1].revents) {
-      clearEvent(mWake.get());
+      mWake.clear();
     }
     pump(false);
   }
@@ -355,7 +336,7 @@ void InotifyHub::fail(int error) {
   // No further operation can use the instance. Outstanding polls have the wake fd or a subscriber's ready fd
   // in the same set. All reads and registration changes check mFailed under this lock.
   mKernel.reset();
-  signalEvent(mWake.get());
+  mWake.signal();
   for (InotifySubscription *subscription : mSubscriptions) {
     if (subscription != nullptr) {
       subscription->setReadable(true);
@@ -385,8 +366,7 @@ bool InotifyHub::isHeld() {
 #endif
 }
 
-InotifySubscription::InotifySubscription():
-  mReady(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+InotifySubscription::InotifySubscription() {}
 
 std::unique_ptr<InotifySubscription> InotifySubscription::create(bool shared) {
   if constexpr (PRIVATE_LIBINOTIFY) shared = false;
@@ -453,7 +433,7 @@ InotifySubscription::~InotifySubscription() {
         [](const auto *member) { return member != nullptr; })) {
     // close() releases the whole tree in one operation. An overlapping start() acquires a fresh instance.
     mHub->mStopping = true;
-    signalEvent(mHub->mWake.get());
+    mHub->mWake.signal();
     lock.unlock();
     if (mHub->mThread.joinable()) mHub->mThread.join();
     lock.lock();
@@ -827,9 +807,9 @@ void InotifySubscription::setReadable(bool readable) {
   }
   mReadable = readable;
   if (readable) {
-    signalEvent(mReady.get());
+    mReady.signal();
   } else {
-    clearEvent(mReady.get());
+    mReady.clear();
   }
 }
 
@@ -854,7 +834,7 @@ void InotifySubscription::holdHub(const std::string &directory) {
   std::lock_guard<std::mutex> lock(mHub->mMutex);
   mHub->mReleaseFile = directory + "/nsfw-test-release-inotify-hub";
   mHub->mHeldUntil = std::chrono::steady_clock::now() + std::chrono::minutes(1);
-  signalEvent(mHub->mWake.get());
+  mHub->mWake.signal();
   // Tells the spec that nothing is read from now on.
   int held = open((directory + "/nsfw-test-inotify-hub-held").c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
   if (held != -1) {

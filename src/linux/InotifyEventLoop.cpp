@@ -9,7 +9,7 @@ InotifyEventLoop::InotifyEventLoop(
   mSubscription(subscription),
   mInotifyService(inotifyService)
 {
-  if (pipe2(mWakePipe, O_CLOEXEC | O_NONBLOCK) == -1) return;
+  if (!mWake.isOpen()) return;
   // The scan of a directory tree created or moved in recurses once per level on this thread, and musl's default stack
   // is 128 KiB: at least glibc's usual 8 MiB, which libuv also gives the thread that runs the first scan.
   const size_t stackSize = 8 * 1024 * 1024;
@@ -48,11 +48,7 @@ void InotifyEventLoop::wakeForEntryRetry() {
 }
 
 void InotifyEventLoop::wake() {
-  ssize_t sent;
-  do {
-    sent = write(mWakePipe[1], "1", 1);
-  } while (sent == -1 && errno == EINTR);
-  if (sent == -1 && errno != EAGAIN) mInotifyService->setError({"Cannot wake inotify reader"});
+  if (!mWake.signal()) mInotifyService->setError({"Cannot wake inotify reader"});
 }
 
 // A move whose IN_MOVED_TO didn't come: the entry most likely went somewhere that isn't watched (outside the watched
@@ -449,7 +445,7 @@ void InotifyEventLoop::work() {
     timeout = timeout < 0 ? untilRootCheck : std::min(timeout, untilRootCheck);
     pollfd inputs[] = {
       { mSubscription.readyDescriptor(), POLLIN, 0 },
-      { mWakePipe[0], POLLIN, 0 },
+      { mWake.get(), POLLIN, 0 },
       { mSubscription.instanceDescriptor(), POLLIN, 0 }
     };
     int ready = poll(inputs, 3, timeout);
@@ -462,9 +458,7 @@ void InotifyEventLoop::work() {
       break;
     }
     if (inputs[1].revents & POLLIN) {
-      char signals[64];
-      ssize_t consumed = read(mWakePipe[0], signals, sizeof(signals));
-      (void)consumed;
+      mWake.clear();
     }
     if (!inputs[0].revents && !inputs[2].revents) {
       if (renamePending) {
@@ -577,8 +571,5 @@ InotifyEventLoop::~InotifyEventLoop() {
       pthread_cancel(mEventLoop);
     }
     pthread_join(mEventLoop, NULL);
-  }
-  for (int fd : mWakePipe) {
-    if (fd >= 0) close(fd);
   }
 }

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../WatchError.h"
+#include "EventFd.h"
 #include "FileDescriptor.h"
 #include "InotifyDispatch.h"
 
@@ -76,7 +77,7 @@ private:
 
   FileDescriptor mKernel;
   // Has the thread look again at what it waits for, and stop.
-  FileDescriptor mWake;
+  EventFd mWake;
   // Linux sets the capacity at instance creation. Native FreeBSD also applies subsequent sysctl changes.
   const int mInitialQueueLimit;
   int mQueueLimit;
@@ -167,7 +168,7 @@ private:
   // What the queue's storage keeps once it is read empty.
   static constexpr size_t RETAINED_QUEUE_SIZE = 64 * 1024;
 
-  FileDescriptor mReady;
+  EventFd mReady;
   std::shared_ptr<InotifyHub> mHub;
   InotifyDispatch::Subscriber mSubscriber = InotifyDispatch::NO_SUBSCRIBER;
   // With the hub's lock: the events not read yet, as the kernel lays them out, from mHead on.

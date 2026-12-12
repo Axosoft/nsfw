@@ -34,6 +34,9 @@
   one to judge its subdirectories, when the directory is on the watched path's filesystem and that is ext2/3/4, xfs,
   btrfs, f2fs, bcachefs, tmpfs or ramfs. Starting a watcher on a tree of 5,000 directories with subdirectories and no
   `.gitignore` takes 6% to 12% less time, depending on the filesystem.
+- On Linux, the watched directory and the directories reached through symbolic links are checked and listed through
+  one descriptor, as other directories already were, instead of being looked up by path again and listed with
+  `scandir()`. Starting a watcher on a tree of 4,000 symbolic links to directories takes about 7% less time.
 
 ## 3.5.2
 

@@ -79,9 +79,6 @@ bool listsWhatLookupsFind(const std::string &path, dev_t device) {
 #endif
 }
 
-// Set by the noting filters below: whether the last scandir() on this thread listed a .gitignore.
-thread_local bool scandirNamedIgnoreFile = false;
-
 bool isChildName(const char *name) {
   return std::strcmp(name, ".") != 0 && std::strcmp(name, "..") != 0;
 }
@@ -96,11 +93,6 @@ int isChildEntry(const dirent *entry) {
 
 int mayBeDirectory(const dirent *entry) {
   return mayBeDirectoryType(entry->d_type) && isChildName(entry->d_name);
-}
-
-template <int (*Filter)(const dirent *)> int notingIgnoreFile(const dirent *entry) {
-  if (filterpaths::isIgnoreFileName(entry->d_name)) scandirNamedIgnoreFile = true;
-  return Filter(entry);
 }
 
 #ifdef __linux__
@@ -131,7 +123,7 @@ template <typename Take> void forEachListed(const char *buffer, long length, boo
     if (record->d_ino == 0) continue;
 #endif
     if (namesIgnoreFile != nullptr && filterpaths::isIgnoreFileName(name)) *namesIgnoreFile = true;
-    if (isChildName(name) && (listsFiles || mayBeDirectoryType(record->d_type))) {
+    if ((listsFiles || mayBeDirectoryType(record->d_type)) && isChildName(name)) {
       take(name, record->d_type);
     }
   }
@@ -3124,9 +3116,10 @@ struct InotifyTree::DirectoryDescriptor {
   DirectoryDescriptor &operator=(const DirectoryDescriptor &) = delete;
   ~DirectoryDescriptor() { close(); }
 
-  // O_NOFOLLOW: a symlink found there is left to lstat(), as anything else that keeps it from being opened is.
-  bool open(const std::string &path, struct stat &file) {
-    descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  // follow: for a node known by where its path leads, the root or one held through a symlink. Otherwise O_NOFOLLOW: a
+  // symlink found there is left to lstat(), as anything else that keeps it from being opened is.
+  bool open(const std::string &path, struct stat &file, bool follow) {
+    descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | (follow ? 0 : O_NOFOLLOW) | O_CLOEXEC);
     if (descriptor != -1 && fstat(descriptor, &file) != 0) {
       close();
     }
@@ -3181,9 +3174,8 @@ bool InotifyTree::InotifyNode::start(const std::string &fullPath, EmitCreatedEve
   #endif
 
 #ifdef __linux__
-  // Not one held through a symlink, which O_NOFOLLOW doesn't open.
   DirectoryDescriptor opened;
-  DirectoryDescriptor *listed = mThroughSymlink ? nullptr : &opened;
+  DirectoryDescriptor *listed = &opened;
 #else
   // Listed by its path: reading a directory from a descriptor takes getdents64.
   DirectoryDescriptor *listed = nullptr;
@@ -3220,16 +3212,19 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   InotifyTree::Creating creating(mTree);
   // What it reports can't be told from its IN_CREATE where a rename may have put another directory at its path.
   const bool reportEntry = !rescan || reportEntries;
-  // Only reporting or replacing a previously rejected symlink needs ordinary files. Filtering in scandir keeps
-  // those entries out of its allocations and its locale-ordered sort.
+  // Only reporting or replacing a previously rejected symlink needs ordinary files. Filtering while listing keeps
+  // those entries out of the listing's allocations and its locale-ordered sort.
   const bool listsFiles = (emitCreatedEvent && reportEntry) || mTree->mRejectedLinks.count(this) > 0;
   // To judge its children, the filter needn't open a .gitignore the listing doesn't name, where the listing can be
   // trusted: on the watched path's filesystem, when that is a local one.
   const bool notesIgnoreFile = mTree->mFilter->respectsGitignore() && mTree->mListsWhatLookupsFind &&
     mDevice == mTree->mWatchedDirectory.first;
   DirectoryListing listing;
+  // Only a listing from the descriptor notes a .gitignore: without one, its judgments read it as ever.
+  bool listedByDescriptor = false;
 #ifdef __linux__
   if (opened != nullptr && opened->descriptor != -1) {
+    listedByDescriptor = true;
     listing.countOrError = readDirectory(opened->descriptor, mTree->listingBuffer(), LISTING_BUFFER_SIZE, listsFiles,
       notesIgnoreFile, listing);
     const int error = errno;
@@ -3238,11 +3233,8 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   } else
 #endif
   {
-    scandirNamedIgnoreFile = false;
-    int (*filter)(const dirent *) = listsFiles ? isChildEntry : mayBeDirectory;
-    if (notesIgnoreFile) filter = listsFiles ? notingIgnoreFile<isChildEntry> : notingIgnoreFile<mayBeDirectory>;
-    listing.countOrError = scandir(fullPath.c_str(), &listing.entries, filter, alphasort);
-    listing.namesIgnoreFile = scandirNamedIgnoreFile;
+    listing.countOrError = scandir(fullPath.c_str(), &listing.entries, listsFiles ? isChildEntry : mayBeDirectory,
+      alphasort);
   }
   if (listing.countOrError < 0) {
     if (mTree->recordFilterScanFailure(errno, fullPath)) mTree->mUnscannedRestorations.insert(this);
@@ -3262,7 +3254,7 @@ bool InotifyTree::InotifyNode::scan(const std::string &fullPath, EmitCreatedEven
   mTree->mUnscannedRestorations.erase(this);
   // Its watch came before the listing: a .gitignore created since queues an event that has it read.
   InotifyTree::ListingWithoutIgnoreFile listedWithoutIgnoreFile(mTree,
-    notesIgnoreFile && !listing.namesIgnoreFile ? this : nullptr);
+    notesIgnoreFile && listedByDescriptor && !listing.namesIgnoreFile ? this : nullptr);
 
   uint64_t reportedUntil = 0;
   if (emitCreatedEvent && reportEntry && listing.countOrError > 0 && mWatchDescriptorInitialized &&
@@ -3651,7 +3643,12 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
   if (mWatchDescriptor == -1) return false;
   struct stat file;
   bool link = false;
-  if (opened == nullptr || !opened->open(fullPath, file)) {
+  // Opened through a symlink, the descriptor can't tell whether the path is one: only sight() needs to know, for an
+  // alias of a watched directory.
+  bool linkKnown = true;
+  if (opened != nullptr && opened->open(fullPath, file, mThroughSymlink)) {
+    linkKnown = !mThroughSymlink;
+  } else {
     if (lstat(fullPath.c_str(), &file) != 0) return false;
     link = S_ISLNK(file.st_mode);
     if ((link && stat(fullPath.c_str(), &file) != 0) || !S_ISDIR(file.st_mode)) return false;
@@ -3659,6 +3656,11 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
 
   auto owner = mTree->findNodeByWatchDescriptor(mWatchDescriptor);
   if (owner && owner->mDevice == file.st_dev && owner->mInodeNumber == file.st_ino) {
+    if (!linkKnown) {
+      struct stat entry;
+      if (lstat(fullPath.c_str(), &entry) != 0) return false;
+      link = S_ISLNK(entry.st_mode);
+    }
     if (mParent) mTree->sight(mParent, mParent->getFullPath(), mName, file, link);
     return false;
   }

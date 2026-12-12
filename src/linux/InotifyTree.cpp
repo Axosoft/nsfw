@@ -85,7 +85,7 @@ template <typename Take> void forEachListed(const char *buffer, long length, boo
     // glibc's readdir() skips these, musl's doesn't.
     if (record->d_ino == 0) continue;
 #endif
-    if (isChildName(name) && (listsFiles || mayBeDirectoryType(record->d_type))) {
+    if ((listsFiles || mayBeDirectoryType(record->d_type)) && isChildName(name)) {
       take(name, record->d_type);
     }
   }
@@ -3075,9 +3075,10 @@ struct InotifyTree::DirectoryDescriptor {
   DirectoryDescriptor &operator=(const DirectoryDescriptor &) = delete;
   ~DirectoryDescriptor() { close(); }
 
-  // O_NOFOLLOW: a symlink found there is left to lstat(), as anything else that keeps it from being opened is.
-  bool open(const std::string &path, struct stat &file) {
-    descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  // follow: for a node held through a symlink, whose watch followed it too. Otherwise O_NOFOLLOW: a symlink found there
+  // is left to lstat(), as anything else that keeps it from being opened is.
+  bool open(const std::string &path, struct stat &file, bool follow) {
+    descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | (follow ? 0 : O_NOFOLLOW) | O_CLOEXEC);
     if (descriptor != -1 && fstat(descriptor, &file) != 0) {
       close();
     }
@@ -3132,9 +3133,8 @@ bool InotifyTree::InotifyNode::start(const std::string &fullPath, EmitCreatedEve
   #endif
 
 #ifdef __linux__
-  // Not one held through a symlink, which O_NOFOLLOW doesn't open.
   DirectoryDescriptor opened;
-  DirectoryDescriptor *listed = mThroughSymlink ? nullptr : &opened;
+  DirectoryDescriptor *listed = &opened;
 #else
   // Listed by its path: reading a directory from a descriptor takes getdents64.
   DirectoryDescriptor *listed = nullptr;
@@ -3591,7 +3591,12 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
   if (mWatchDescriptor == -1) return false;
   struct stat file;
   bool link = false;
-  if (opened == nullptr || !opened->open(fullPath, file)) {
+  // Opened through a symlink, the descriptor can't tell whether the path is one: only sight() needs to know, for an
+  // alias of a watched directory.
+  bool linkKnown = true;
+  if (opened != nullptr && opened->open(fullPath, file, mThroughSymlink)) {
+    linkKnown = !mThroughSymlink;
+  } else {
     if (lstat(fullPath.c_str(), &file) != 0) return false;
     link = S_ISLNK(file.st_mode);
     if ((link && stat(fullPath.c_str(), &file) != 0) || !S_ISDIR(file.st_mode)) return false;
@@ -3599,6 +3604,10 @@ bool InotifyTree::InotifyNode::registrationMatchesPath(const std::string &fullPa
 
   auto owner = mTree->findNodeByWatchDescriptor(mWatchDescriptor);
   if (owner && owner->mDevice == file.st_dev && owner->mInodeNumber == file.st_ino) {
+    if (!linkKnown) {
+      struct stat entry;
+      link = lstat(fullPath.c_str(), &entry) == 0 && S_ISLNK(entry.st_mode);
+    }
     if (mParent) mTree->sight(mParent, mParent->getFullPath(), mName, file, link);
     return false;
   }

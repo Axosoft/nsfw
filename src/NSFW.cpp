@@ -15,6 +15,7 @@ namespace {
   // The deliveries alive in the process, across every environment, so a test can tell that none outlives its
   // environment.
   std::atomic<int64_t> liveDeliveries{0};
+  std::atomic<uint64_t> queuedErrors{0};
 
   struct DeliveryCount {
     DeliveryCount() { liveDeliveries.fetch_add(1, std::memory_order_relaxed); }
@@ -198,7 +199,11 @@ bool NSFW::Run::reportError() {
 
 void NSFW::Run::deliverRunResult(WatchError error, std::optional<RunDelivery::Reload> reload) {
   auto delivery = std::unique_ptr<RunDelivery>(new RunDelivery{ std::move(error), mWatcher, mRunId, reload, {} });
-  if (mRunCallback.NonBlockingCall(delivery.get()) == napi_ok) delivery.release();
+  if (mRunCallback.NonBlockingCall(delivery.get()) == napi_ok) {
+    delivery.release();
+    // Let tests wait until the error callback has been queued.
+    if (!reload) queuedErrors.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void NSFW::Run::deliverReloads(const WatchError &terminalError) {
@@ -1075,6 +1080,13 @@ Napi::Object NSFW::Init(Napi::Env env, Napi::Object exports) {
     nsfwConstructor.DefineProperty(Napi::PropertyDescriptor::Function(
       "getLiveDeliveryCount",
       &NSFW::LiveDeliveryCount,
+      napi_static
+    ));
+    nsfwConstructor.DefineProperty(Napi::PropertyDescriptor::Function(
+      "getQueuedErrorCount",
+      [](const Napi::CallbackInfo &info) {
+        return Napi::Number::New(info.Env(), static_cast<double>(queuedErrors.load(std::memory_order_relaxed)));
+      },
       napi_static
     ));
   }

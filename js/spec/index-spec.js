@@ -2618,48 +2618,52 @@ describe('Node Sentinel File Watcher', function() {
 
     it('delivers no batch after errorCallback when more than a thousand wait for a busy thread', async function() {
       const inPath = path.join(workDir, 'test4');
-      let errored = false;
+      const { getLiveDeliveryCount, getQueuedErrorCount } = nsfw._native;
+      // These counters are process-wide. Drain deliveries left by previous tests before starting this watcher.
+      await waitUntil(() => getLiveDeliveryCount() === 0, { message: 'Previous deliveries did not drain' });
+      const queuedErrors = getQueuedErrorCount();
+      let errorDetails;
       let batchesBeforeError = 0;
       let batchesAfterError = 0;
-      let watch = await nsfw(inPath, () => {
-        if (errored) batchesAfterError++;
+      let deliveriesAtError = 0;
+      const watch = await nsfw(inPath, () => {
+        if (errorDetails) batchesAfterError++;
         else batchesBeforeError++;
       }, {
         debounceMS: 1,
-        errorCallback() { errored = true; }
+        errorCallback(_, details) {
+          errorDetails = details;
+          deliveriesAtError = getLiveDeliveryCount();
+        }
       });
       try {
         await watch.start();
-        // Writes a file about every millisecond while this thread takes none of the batches.
-        let written = 0;
-        const changeWhileBlocked = ms => {
-          const until = Date.now() + ms;
-          while (Date.now() < until) {
-            fs.writeFileSync(path.join(inPath, `busy-${written++ % 50}.file`), String(written));
-            blockThread(1);
-          }
-        };
-        // How often batches come depends on the platform and the machine (FSEvents and ReadDirectoryChangesW coalesce
-        // changes), so a first second measures it. Fewer than 1000 batches all come in one pass.
-        changeWhileBlocked(1000);
-        await sleep(DEBOUNCE * 5);
-        const batchesPerSecond = batchesBeforeError;
-        assert.ok(batchesPerSecond > 0, 'No batch came');
-        batchesBeforeError = 0;
-        // Twice as many as Node dispatches of a thread-safe function in one pass: the error reaches this thread after
-        // the first 1000, before the ones that follow.
-        changeWhileBlocked(Math.min(2000 / batchesPerSecond, 60) * 1000);
+        // Keep JavaScript blocked while the native thread queues more calls than Node can dispatch in one pass.
+        const target = 1100;
+        const batchDeadline = performance.now() + 60000;
+        for (let written = 0; getLiveDeliveryCount() < target && performance.now() < batchDeadline; written++) {
+          fs.writeFileSync(path.join(inPath, `busy-${written % 50}.file`), String(written));
+          blockThread(1);
+        }
+        const pending = getLiveDeliveryCount();
+        assert.ok(pending >= target, `Setup queued only ${pending} of ${target} required batches`);
+        assert.strictEqual(getQueuedErrorCount(), queuedErrors, 'An error was queued before removing the root');
+
         fs.rmSync(inPath, { recursive: true });
-        blockThread(1000);
-        await waitUntil(() => errored, { message: 'No error' });
-        await sleep(DEBOUNCE * 5);
-        // Node stopped at its limit for one pass before the error came.
-        assert.ok(batchesBeforeError >= 999,
-          `Only ${batchesBeforeError} batches came before the error, at ${batchesPerSecond} a second`);
+        const errorDeadline = performance.now() + 15000;
+        while (getQueuedErrorCount() === queuedErrors && performance.now() < errorDeadline) blockThread(1);
+        assert.ok(getQueuedErrorCount() > queuedErrors, 'No error queued after removing the root');
+
+        await waitUntil(() => errorDetails && getLiveDeliveryCount() === 0,
+          { message: () => errorDetails ? 'Pending deliveries did not drain after the error' : 'No error delivered' });
+        assert.strictEqual(errorDetails.reason, 'root-changed');
         assert.strictEqual(batchesAfterError, 0, `${batchesAfterError} batches came after the error`);
+        // Node dispatched its first pass and still had batches waiting when it called errorCallback.
+        assert.ok(batchesBeforeError >= 999,
+          `Only ${batchesBeforeError} batches came before the error`);
+        assert.ok(deliveriesAtError > 1, 'No batches were pending when the error was delivered');
       } finally {
         await watch.stop().catch(() => {});
-        watch = null;
       }
     });
 

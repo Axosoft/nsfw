@@ -6094,7 +6094,7 @@ describe('Node Sentinel File Watcher', function() {
       });
 
       it('reads the ignore file of a directory it reaches through a symlink', async function(t) {
-        // Only Linux follows the symlink. It lists such a directory by name, not through a descriptor.
+        // Only Linux follows the symlink.
         if (process.platform !== 'linux') return t.skip();
         await makeRepository('');
         const target = path.join(workDir, 'linked target');

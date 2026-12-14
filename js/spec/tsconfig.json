@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "declaration": false,
+    "allowJs": true,
+    "checkJs": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "module": "nodenext",
+    "verbatimModuleSyntax": true
+  },
+  "include": ["common.js", "slow/fixture.js", "**/*.ts", "**/*.mts"],
+  "exclude": ["types"]
+}

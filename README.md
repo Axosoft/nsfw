@@ -599,6 +599,15 @@ pnpm test
 `pnpm exec prebuildify --napi --strip` builds the binary for the current platform into `prebuilds/` (add `--tag-libc`
 on Linux), and `NSFW_TEST_PREBUILT=1 pnpm test` runs the tests against it instead of a build of its own.
 
+### Writing tests
+Use Node 22.18 or later on the 22.x line, or Node 24+. Add new TypeScript tests as `js/spec/*-spec.mts`, or
+`js/spec/slow/*-spec.mts` for tests that need the slow build. The runner picks them up alongside the JavaScript specs.
+The `.mts` extension tells Node to use ES modules in this CommonJS package. Use explicit file extensions in imports
+and only TypeScript syntax that Node can strip. Import NSFW from the compiled `js/dist/index.js` using a relative path.
+
+`pnpm test:types` builds the library and checks the public API example, shared JavaScript helpers and TypeScript
+specs. `pnpm test` runs these checks too. Existing JavaScript specs can move to TypeScript as they change.
+
 ### Releasing
 1. Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z` (or `## X.Y.Z - YYYY-MM-DD`) and set `"version"` in
    `package.json` to `X.Y.Z`, through a pull request.

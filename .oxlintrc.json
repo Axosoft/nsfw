@@ -28,7 +28,7 @@
   },
   "overrides": [
     {
-      "files": ["*.ts"],
+      "files": ["*.ts", "*.mts"],
       "rules": {
         "typescript/no-require-imports": ["error", { "allowAsImport": true }],
         "jsdoc/require-param": "off",

@@ -14,8 +14,6 @@
 
 namespace {
 
-constexpr char IGNORE_FILE[] = ".gitignore";
-
 using namespace filterpaths;
 
 ReadResult readRules(const std::string &path, PathFilter::Rules &rules, bool ignoreFile = false) {
@@ -324,13 +322,14 @@ void PathFilter::refresh(CachedRules &cached, const std::string &file, bool igno
 // A directory never read took part in no decision, so reading it for the first time changes none: the generation
 // stays. Rules a decision the tree still holds used are never dropped, only made stale or moved along, see
 // entryMoved(); forget() drops them only once nothing below is watched. A first read that fails stands for no rules
-// (or, for the tree, for ignoring every directory below) until a retry.
-const PathFilter::CachedRules &PathFilter::rulesOf(const std::string &directory) {
+// (or, for the tree, for ignoring every directory below) until a retry. absent: its listing, taken after its watch,
+// named no .gitignore, so it has none, whatever an open() of one would have failed with.
+const PathFilter::CachedRules &PathFilter::rulesOf(const std::string &directory, bool absent) {
   const std::string key = keyOf(directory);
   auto found = mDirectoryRules.find(key);
   if (found == mDirectoryRules.end()) {
     Rules rules;
-    const bool failed = readRules(ignoreFileOf(directory), rules, true) == ReadResult::FAILED;
+    const bool failed = !absent && readRules(ignoreFileOf(directory), rules, true) == ReadResult::FAILED;
     mFailedReads = mFailedReads || failed;
     // Read for the first time: nothing applied other rules here.
     Rules applied = mTracksApplied ? rules : Rules();
@@ -442,10 +441,10 @@ bool PathFilter::isIgnoredByGit(const std::string &relative, bool isDirectory, b
   // A .gitignore closer to the path takes precedence over the ones above it.
   size_t slash = path.rfind('/');
   DirectoryState *directory = &directoryOf(slash == std::string::npos ? "" : path.substr(0, slash));
-  for (;;) {
+  for (bool listed = true;; listed = false) {
     const bool top = slash == std::string::npos;
     if (directory->rules == NULL || directory->rules->stale) {
-      directory->rules = &rulesOf(top ? "" : path.substr(0, slash));
+      directory->rules = &rulesOf(top ? "" : path.substr(0, slash), mParentLacksIgnoreFile && listed);
     }
     const CachedRules &cached = *directory->rules;
     if (conservative && cached.failed && !cached.everRead) {
@@ -670,7 +669,8 @@ bool PathFilter::judge(const std::string &directory, const std::string &name, Ki
   return result;
 }
 
-bool PathFilter::isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory) {
+bool PathFilter::isChildIgnored(const std::string &directory, const std::string &name, bool isDirectory,
+  bool parentLacksIgnoreFile) {
   std::string path;
   if (!mActive || !toEntry(directory, name, path)) {
     return false;
@@ -683,6 +683,9 @@ bool PathFilter::isChildIgnored(const std::string &directory, const std::string 
       return true;
     }
   }
+  // No call under mMutex nests, so it was false before.
+  struct ParentHint { bool &on; ~ParentHint() { on = false; } } hint { mParentLacksIgnoreFile };
+  mParentLacksIgnoreFile = parentLacksIgnoreFile;
   return isIgnoredBelowWatched(path, isDirectory, true);
 }
 
@@ -712,8 +715,7 @@ bool PathFilter::mayChangeRules(const std::string &name, bool replaced) const {
   // Windows may report it by its short name, which only toEntry() expands.
   if (mayBeShortName(name)) return true;
 #endif
-  return matchesInfoExcludeName(name) ||
-    (name.size() == sizeof(IGNORE_FILE) - 1 && startsWith(name, IGNORE_FILE, mCaseSensitive));
+  return matchesInfoExcludeName(name) || isIgnoreFileName(name.c_str());
 }
 
 void PathFilter::entryChanged(const std::string &spelledDirectory, const std::string &spelledName, bool replaced) {
@@ -781,7 +783,7 @@ void PathFilter::entryChanged(const std::string &spelledDirectory, const std::st
 void PathFilter::refreshIgnoreFileOf(const std::string &entry) {
   const size_t slash = entry.rfind('/');
   const std::string entryName = slash == std::string::npos ? entry : entry.substr(slash + 1);
-  if (mCaseSensitive ? entryName != IGNORE_FILE : lower(entryName) != IGNORE_FILE) {
+  if (!isIgnoreFileName(entryName.c_str())) {
     return;
   }
   const std::string parent = slash == std::string::npos ? "" : entry.substr(0, slash);

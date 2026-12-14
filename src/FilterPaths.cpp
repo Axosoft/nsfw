@@ -27,6 +27,14 @@ char lowerAscii(char c) {
 }
 
 
+bool isIgnoreFileName(const char *name) {
+  // Up to and including the terminating NUL, so a longer name doesn't match.
+  for (size_t i = 0; i < sizeof(IGNORE_FILE); ++i) {
+    if (lowerAscii(name[i]) != IGNORE_FILE[i]) return false;
+  }
+  return true;
+}
+
 bool startsWith(const std::string &value, const std::string &prefix, bool caseSensitive) {
   if (value.size() < prefix.size()) {
     return false;

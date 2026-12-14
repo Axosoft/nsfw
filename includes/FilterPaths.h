@@ -9,6 +9,12 @@ namespace filterpaths {
 enum class EntryKind { UNKNOWN, FILE, DIRECTORY };
 enum class ReadResult { READ, MISSING, FAILED };
 
+constexpr char IGNORE_FILE[] = ".gitignore";
+
+// Whether name is IGNORE_FILE in any case: a case-insensitive directory opens it by another spelling. Where names
+// differ by case, another one only has IGNORE_FILE read again.
+bool isIgnoreFileName(const char *name);
+
 bool startsWith(const std::string &value, const std::string &prefix, bool caseSensitive);
 std::string toGeneric(std::string path);
 std::string fromGeneric(std::string path);

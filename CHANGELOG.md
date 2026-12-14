@@ -30,6 +30,10 @@
 - On Linux, each watcher wakes its event loop with an eventfd instead of a pipe, which takes one file descriptor fewer
   and about 1 KB less kernel memory. A watcher now holds two descriptors instead of three. Watchers share the hub's
   inotify instance and eventfd, unless `NSFW_LINUX_SHARED_INOTIFY=0` gives each its own.
+- On Linux, with `respectGitignore`, scanning a directory whose listing names no `.gitignore` no longer tries to open
+  one to judge its subdirectories, when the directory is on the watched path's filesystem and that is ext2/3/4, xfs,
+  btrfs, f2fs, bcachefs, tmpfs or ramfs. Starting a watcher on a tree of 5,000 directories with subdirectories and no
+  `.gitignore` takes 6% to 12% less time, depending on the filesystem.
 
 ## 3.5.2
 

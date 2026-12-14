@@ -8,7 +8,7 @@
     "build": "node js/scripts/build.js",
     "prepare": "node js/scripts/build.js",
     "lint": "oxlint js/src js/spec",
-    "test:types": "node js/scripts/build.js && tsc -p js/spec/types",
+    "test:types": "node js/scripts/build.js && tsc -p js/spec/types && tsc -p js/spec",
     "test": "pnpm lint && node js/scripts/test.js",
     "test:nolint": "node js/scripts/test.js"
   },

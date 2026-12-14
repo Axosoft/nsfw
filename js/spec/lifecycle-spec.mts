@@ -1,26 +1,26 @@
-const { describe } = require('node:test');
-const assert = require('assert');
-const cp = require('child_process');
-const fsp = require('fs/promises');
-const os = require('os');
-const path = require('path');
-const { afterEach, beforeEach, it, remove } = require('./common');
+import assert from 'node:assert';
+import { spawn } from 'node:child_process';
+import { mkdtemp } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe } from 'node:test';
+import { afterEach, beforeEach, it, remove } from './common.js';
 
 describe('Directory watcher lifecycle recovery', function() {
-  let directory;
+  let directory: string;
 
   beforeEach(async function() {
-    directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'nsfw-lifecycle-'));
+    directory = await mkdtemp(path.join(os.tmpdir(), 'nsfw-lifecycle-'));
   });
 
   afterEach(async function() {
     await remove(directory);
   });
 
-  function runChild(mode, env = {}, timeoutMS = 20000) {
-    return new Promise((resolve, reject) => {
-      const child = cp.spawn(process.execPath, [
-        '--expose-gc', path.join(__dirname, 'lifecycle-child.js'), mode, directory
+  function runChild(mode: string, env: NodeJS.ProcessEnv = {}, timeoutMS = 20000) {
+    return new Promise<{ code: number | null, signal: NodeJS.Signals | null }>((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        '--expose-gc', path.join(import.meta.dirname, 'lifecycle-child.js'), mode, directory
       ], { stdio: 'inherit', env: { ...process.env, ...env } });
       const timer = setTimeout(() => {
         child.kill();

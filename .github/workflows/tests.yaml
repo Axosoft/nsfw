@@ -301,7 +301,7 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          apt-get update && apt-get install -y git libatomic1
+          apt-get update && apt-get install -y git libatomic1 unzip
 
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
@@ -317,19 +317,12 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       # Waits for the binary of this platform only now, so the steps above run while it builds.
-      - name: Wait for the prebuilt binary
-        id: wait-prebuilt
+      - name: Download the prebuilt binary
+        id: prebuilt
         if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node js/scripts/wait-for-artifact.js prebuilds-linux-${{ matrix.arch }}-glibc "Prebuild (linux-${{ matrix.arch }}, glibc)"
-
-      - uses: actions/download-artifact@v8
-        id: prebuilt
-        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
-        with:
-          name: prebuilds-linux-${{ matrix.arch }}-glibc
-          path: prebuilds
+        run: node js/scripts/wait-for-artifact.js prebuilds-linux-${{ matrix.arch }}-glibc "Prebuild (linux-${{ matrix.arch }}, glibc)" prebuilds
 
       - name: Run tests
         id: tests
@@ -422,19 +415,12 @@ jobs:
           '
 
       # Waits for the binary of this platform only now, so the steps above run while it builds.
-      - name: Wait for the prebuilt binary
-        id: wait-prebuilt
+      - name: Download the prebuilt binary
+        id: prebuilt
         if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node js/scripts/wait-for-artifact.js prebuilds-linux-${{ matrix.arch }}-musl "Prebuild (linux-${{ matrix.arch }}, musl)"
-
-      - uses: actions/download-artifact@v8
-        id: prebuilt
-        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
-        with:
-          name: prebuilds-linux-${{ matrix.arch }}-musl
-          path: prebuilds
+        run: node js/scripts/wait-for-artifact.js prebuilds-linux-${{ matrix.arch }}-musl "Prebuild (linux-${{ matrix.arch }}, musl)" prebuilds
 
       - name: Run tests
         id: tests
@@ -483,19 +469,12 @@ jobs:
         run: pnpm test
 
       # Waits for the binary of this platform only now, so the steps above run while it builds.
-      - name: Wait for the prebuilt binary
-        id: wait-prebuilt
+      - name: Download the prebuilt binary
+        id: prebuilt
         if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node js/scripts/wait-for-artifact.js prebuilds-darwin-${{ matrix.arch }} "Prebuild (darwin-${{ matrix.arch }})"
-
-      - uses: actions/download-artifact@v8
-        id: prebuilt
-        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
-        with:
-          name: prebuilds-darwin-${{ matrix.arch }}
-          path: prebuilds
+        run: node js/scripts/wait-for-artifact.js prebuilds-darwin-${{ matrix.arch }} "Prebuild (darwin-${{ matrix.arch }})" prebuilds
 
       # Runs even when the slow suite failed, so both results show.
       - name: Run the normal suite
@@ -546,19 +525,12 @@ jobs:
         run: pnpm test
 
       # Waits for the binary of this platform only now, so the steps above run while it builds.
-      - name: Wait for the prebuilt binary
-        id: wait-prebuilt
+      - name: Download the prebuilt binary
+        id: prebuilt
         if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node js/scripts/wait-for-artifact.js prebuilds-win32-${{ matrix.arch }} "Prebuild (win32-${{ matrix.arch }})"
-
-      - uses: actions/download-artifact@v8
-        id: prebuilt
-        if: ${{ !cancelled() && steps.wait-prebuilt.outcome == 'success' }}
-        with:
-          name: prebuilds-win32-${{ matrix.arch }}
-          path: prebuilds
+        run: node js/scripts/wait-for-artifact.js prebuilds-win32-${{ matrix.arch }} "Prebuild (win32-${{ matrix.arch }})" prebuilds
 
       # Runs even when the faults suite failed, so both results show.
       - name: Run the normal suite

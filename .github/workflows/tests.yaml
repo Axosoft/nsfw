@@ -256,7 +256,16 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          apt-get update && apt-get install -y git build-essential python3 libatomic1
+          # Refresh the indexes on each attempt in case a mirror replaced a package since the last update.
+          for attempt in 1 2 3; do
+            if apt-get update && apt-get install -y git build-essential python3 libatomic1; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          exit 1
 
       - name: Use Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7

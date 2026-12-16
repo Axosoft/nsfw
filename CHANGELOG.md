@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 3.7.0
 
 ### Added
 
 - `WatchErrorDetails` can report a `lossSource` for `'events-lost'`. Linux and native FreeBSD inotify distinguish
   shared kernel overflow, private kernel overflow and a subscription reaching its own queue limit. Every platform
   reports a delivery queue exceeding `maxQueuedEvents`. See [Options](README.md#options).
+- On Linux and FreeBSD with native inotify, the `sharedInotify` option lets each watcher choose between the shared
+  inotify instance and a private one. Setting the option overrides `NSFW_LINUX_SHARED_INOTIFY` for that watcher.
 
 ## 3.6.0
 

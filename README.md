@@ -506,11 +506,15 @@ NSFW uses the operating system's event limit for each subscription queue. If
 that exceeds this limit reports `events-lost` with `lossSource: 'inotify-subscription-queue'` while other
 subscriptions continue draining.
 
-To isolate a watcher, set `NSFW_LINUX_SHARED_INOTIFY=0` before creating it. Each watcher created with this setting
-gets its own inotify instance and kernel queue, so a kernel overflow of it reports `lossSource:
-'private-inotify-queue'` instead of `'shared-inotify-queue'`. This can help diagnose queue pressure or a slow
-filesystem where registering one directory holds up event dispatch for other watchers. Unset the variable to share
-subsequent watchers again. Loading separate copies of the native addon also gives each copy its own instance.
+To isolate a watcher on Linux or on FreeBSD with native inotify, pass `sharedInotify: false` to `nsfw()`.
+The watcher gets its own inotify instance and kernel queue. A kernel overflow reported as `events-lost`
+has `lossSource: 'private-inotify-queue'`. Isolation can help diagnose queue pressure or a slow filesystem
+where registering one directory holds up event dispatch for other watchers.
+
+When `sharedInotify` is omitted, watchers share by default unless `NSFW_LINUX_SHARED_INOTIFY=0` is set when
+they are created. Pass `sharedInotify: true` to share even when the variable is set to `0`. Loading separate
+copies of the native addon also gives each copy its own instance. FreeBSD's legacy libinotify always uses a
+private instance, and platforms without inotify ignore the option.
 
 ## Installation
 ```sh

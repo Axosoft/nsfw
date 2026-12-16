@@ -22,7 +22,8 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     const events = [];
     const errors = [];
     const watch = await nsfw(directory, batch => events.push(...batch), {
-      ...options, debounceMS: 5, errorCallback: (error, details) => errors.push([error.message, details.reason])
+      ...options, debounceMS: 5,
+      errorCallback: (error, details) => errors.push([error.message, details.reason, details.lossSource])
     });
     watches.push(watch);
     await watch.start();
@@ -55,7 +56,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       fs.writeFileSync(release, '', { flag: 'wx' });
       const late = await start(outsidePath);
       await waitUntil(() => active.errors.length && quiet.errors.length, { message: 'Missing overflow callback' });
-      const lost = [['Inotify event queue overflowed, events were lost', 'events-lost']];
+      const lost = [['Inotify event queue overflowed, events were lost', 'events-lost', 'shared-inotify-queue']];
       assert.deepEqual(active.errors, lost);
       assert.deepEqual(quiet.errors, lost);
       await barrier(late.events, outsidePath);
@@ -64,6 +65,29 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       if (!fs.existsSync(release)) fs.writeFileSync(release, '', { flag: 'wx' });
       await Promise.allSettled(watches.splice(0).map(watch => watch.stop()));
       for (const file of [release, held]) fs.rmSync(file, { force: true });
+    }
+  });
+
+  it('reports a kernel overflow of a private instance with its own loss source', async function(t) {
+    const limit = maxQueuedEventsOrSkip(t);
+    if (!limit) return;
+    process.env.NSFW_LINUX_SHARED_INOTIFY = '0';
+    const held = path.join(watchedPath, 'nsfw-test-inotify-hub-held');
+    const release = path.join(watchedPath, 'nsfw-test-release-inotify-hub');
+    try {
+      const solo = await start(watchedPath);
+      touch('nsfw-test-hold-inotify-hub');
+      await waitUntil(() => fs.existsSync(held), { message: 'The hub never stopped reading' });
+      createAndRemove(Math.ceil(limit / 2) + 1);
+      fs.writeFileSync(release, '', { flag: 'wx' });
+      await waitUntil(() => solo.errors.length > 0, { message: 'Missing overflow callback' });
+      assert.deepEqual(solo.errors,
+        [['Inotify event queue overflowed, events were lost', 'events-lost', 'private-inotify-queue']]);
+    } finally {
+      if (!fs.existsSync(release)) fs.writeFileSync(release, '', { flag: 'wx' });
+      await Promise.allSettled(watches.splice(0).map(watch => watch.stop()));
+      for (const file of [release, held]) fs.rmSync(file, { force: true });
+      delete process.env.NSFW_LINUX_SHARED_INOTIFY;
     }
   });
 
@@ -84,7 +108,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       fs.writeFileSync(`${disjoint}.release`, '', { flag: 'wx' });
     }
     const late = await starting;
-    const lost = [['Inotify event queue overflowed, events were lost', 'events-lost']];
+    const lost = [['Inotify event queue overflowed, events were lost', 'events-lost', 'shared-inotify-queue']];
     await waitUntil(() => peer.errors.length > 0);
     assert.deepEqual(peer.errors, lost);
     if (phase === 'before-add') {
@@ -275,7 +299,8 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       touch('nsfw-test-release-event-loop');
     }
     await waitUntil(() => stalled.errors.length > 0);
-    assert.deepEqual(stalled.errors, [['Inotify event queue overflowed, events were lost', 'events-lost']]);
+    assert.deepEqual(stalled.errors,
+      [['Inotify event queue overflowed, events were lost', 'events-lost', 'inotify-subscription-queue']]);
     if (!failPeer) {
       await barrier(healthy.events, outsidePath);
       assert.deepEqual(healthy.errors, []);
@@ -307,6 +332,7 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
       })()]);
       await waitUntil(() => errors.length > 0, { message: 'No terminal event at zero queue capacity' });
       assert.equal(errors[0][1], 'events-lost');
+      assert.equal(errors[0][2], 'inotify-subscription-queue');
       await update;
     } finally {
       process.chdir(cwd);
@@ -325,7 +351,8 @@ describe('Shared inotify queues', { skip: process.platform !== 'linux' }, functi
     await waitForEvent(parent.events, e => e.file === trigger && e.action === nsfw.actions.CREATED);
     await barrier(nested.events, branch);
     await waitUntil(() => parent.errors.length > 0);
-    assert.deepEqual(parent.errors, [['Inotify event queue overflowed, events were lost', 'events-lost']]);
+    // An allocation failure is a synthetic marker, not a real kernel overflow: it stays unclassified.
+    assert.deepEqual(parent.errors, [['Inotify event queue overflowed, events were lost', 'events-lost', undefined]]);
     await barrier(nested.events, branch);
     assert.deepEqual(nested.errors, []);
   });

@@ -322,7 +322,7 @@ describe('Coalescing events', function() {
       await waitUntil(() => errors.length || events.some(e => e.file === 'burst-end'),
         { message: 'Neither a completed burst nor an overflow was delivered' });
       assert.deepStrictEqual(errors, expectOverflow ?
-        [{ message: QUEUE_OVERFLOW, details: { reason: 'events-lost' } }] : []);
+        [{ message: QUEUE_OVERFLOW, details: { reason: 'events-lost', lossSource: 'delivery-queue' } }] : []);
     } finally {
       await watcher.stop().catch(() => {});
     }

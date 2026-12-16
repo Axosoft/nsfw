@@ -117,7 +117,8 @@ void pauseTestRegistration(const char *path, const char *fixture) {
 
 }
 
-InotifyHub::InotifyHub():
+InotifyHub::InotifyHub(bool shared):
+  mShared(shared),
   // Non-blocking: a read tells when nothing is queued, see pump().
   mKernel(inotify_init1(IN_CLOEXEC | IN_NONBLOCK)),
   mInitialQueueLimit(readMaxQueuedEvents()),
@@ -125,8 +126,8 @@ InotifyHub::InotifyHub():
   mMergeEvents(mergeEvents()),
   mReadBuffer(new char[READ_SIZE]) {}
 
-std::shared_ptr<InotifyHub> InotifyHub::create() {
-  std::shared_ptr<InotifyHub> hub(new InotifyHub());
+std::shared_ptr<InotifyHub> InotifyHub::create(bool shared) {
+  std::shared_ptr<InotifyHub> hub(new InotifyHub(shared));
   return hub->mKernel.isOpen() && hub->mWake.isOpen() ? hub : nullptr;
 }
 
@@ -214,7 +215,7 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary, size_t *eventsRead
     if (length > size - position) break;
     const char *name = buffer + position + sizeof(event);
     if constexpr (PRIVATE_LIBINOTIFY) {
-      // libinotify already applied its queue policy before writing to the socket.
+      // libinotify sends its own userspace overflow marker over the socket. Keep its source unclassified.
       auto *subscription = mSubscriptions.front();
       if (!subscription->mOverflowQueued && subscription->append(event, name)) {
         subscription->mOverflowQueued = (event.mask & IN_Q_OVERFLOW) != 0;
@@ -226,7 +227,7 @@ ssize_t InotifyHub::readBatch(RegistrationBoundary *boundary, size_t *eventsRead
           // This loss follows the pre-add drain. Every event for the new member could have been dropped,
           // even if its watch still exists and no record for its descriptor survives.
           finishRegistrationEvents(*boundary, -1);
-          mSubscriptions[boundary->subscriber]->loseEvents();
+          mSubscriptions[boundary->subscriber]->loseEvents(overflowSource());
         } else if (event.wd == boundary->kernelDescriptor && !mDispatch.removalPending(event.wd)) {
           if (event.mask & IN_IGNORED) {
             finishRegistrationEvents(*boundary, -1);
@@ -392,7 +393,7 @@ std::unique_ptr<InotifySubscription> InotifySubscription::create(bool shared) {
       subscription->mHub.reset();
     }
   }
-  subscription->mHub = InotifyHub::create();
+  subscription->mHub = InotifyHub::create(shared);
   if (!subscription->mHub || !subscription->subscribe()) return nullptr;
   if (shared) sharedHub = subscription->mHub;
   return subscription;
@@ -546,7 +547,9 @@ int InotifySubscription::addWatch(const char *path, uint32_t mask, WatchError &s
     if (descriptor == -1 && (mHub->mFailed || !exact)) {
       // Processing a directory creation ahead of an overflow can get here after a peer failed the instance.
       // Preserve the subscription's first terminal cause even if its event loop hasn't reached the marker yet.
-      streamError = mOverflowQueued ? INOTIFY_QUEUE_OVERFLOW : WatchError{readError(mHub->mFailure)};
+      streamError = mOverflowQueued ?
+        WatchError{INOTIFY_QUEUE_OVERFLOW.message, WatchErrorReason::EVENTS_LOST, mLossSource} :
+        WatchError{readError(mHub->mFailure)};
       error = EIO;
     }
   }
@@ -627,7 +630,7 @@ bool InotifySubscription::queuedBytes(size_t &bytes, WatchError &error) {
   }
   if (mHub->mFailed && mOverflowQueued && !isFailingReads()) {
     if (bytes != 0) return true;
-    error = INOTIFY_QUEUE_OVERFLOW;
+    error = {INOTIFY_QUEUE_OVERFLOW.message, WatchErrorReason::EVENTS_LOST, mLossSource};
     return false;
   }
   if (isFailingReads() || mHub->mFailed) {
@@ -748,11 +751,11 @@ bool InotifySubscription::waitReadable(int timeout) {
 void InotifySubscription::queue(int descriptor, const inotify_event &kernelEvent, const char *name) {
   if (mOverflowQueued) return;  // This subscription's run ends at that record.
   if (kernelEvent.mask & IN_Q_OVERFLOW) {
-    loseEvents();
+    loseEvents(mHub->overflowSource());
     return;
   }
   if (mQueuedEvents >= static_cast<size_t>(mHub->mQueueLimit)) {
-    loseEvents();
+    loseEvents(LossSource::INOTIFY_SUBSCRIPTION_QUEUE);
     return;
   }
   inotify_event event = kernelEvent;
@@ -771,12 +774,19 @@ void InotifySubscription::queue(int descriptor, const inotify_event &kernelEvent
   mLastEvent = event.mask & IN_IGNORED ? NO_EVENT : mQueue.size() - sizeof(event) - event.len;
 }
 
-void InotifySubscription::loseEvents() {
+void InotifySubscription::loseEvents(std::optional<LossSource> source) {
   if (mOverflowQueued) return;
   mOverflowQueued = true;
+  mLossSource = source;
   mPendingOverflow = true;
   mLastEvent = NO_EVENT;
   setReadable(true);
+}
+
+WatchError InotifySubscription::overflowError() {
+  CancellationGuard uncancelled;
+  std::lock_guard<std::mutex> lock(mHub->mMutex);
+  return {INOTIFY_QUEUE_OVERFLOW.message, WatchErrorReason::EVENTS_LOST, mLossSource};
 }
 
 bool InotifySubscription::append(const inotify_event &event, const char *name) {

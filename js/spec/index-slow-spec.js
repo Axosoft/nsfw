@@ -100,10 +100,10 @@ describe('Node Sentinel File Watcher (slow)', function() {
     return { watch, errored, events };
   }
 
-  async function expectError(errored, timeout, reason) {
+  async function expectError(errored, timeout, reason, lossSource) {
     const result = await Promise.race([errored, sleep(timeout).then(() => null)]);
     assert.ok(result?.error instanceof Error, `errorCallback was not called within ${timeout} ms`);
-    assert.deepStrictEqual(result.details, { reason });
+    assert.deepStrictEqual(result.details, lossSource === undefined ? { reason } : { reason, lossSource });
     return result.error.message;
   }
 
@@ -123,13 +123,16 @@ describe('Node Sentinel File Watcher (slow)', function() {
       const maxQueuedEvents = maxQueuedEventsOrSkip(t);
       if (!maxQueuedEvents) return;
       const { watch, errored } = await createWatcher();
+      const lossSource = process.env.NSFW_LINUX_SHARED_INOTIFY === '0'
+        ? 'private-inotify-queue'
+        : 'shared-inotify-queue';
       try {
         await watch.start();
         overflowWhileHeld(maxQueuedEvents);
         touch('nsfw-test-release-event-loop');
 
         assert.strictEqual(
-          await expectError(errored, 30000, 'events-lost'),
+          await expectError(errored, 30000, 'events-lost', lossSource),
           'Inotify event queue overflowed, events were lost'
         );
         await assert.rejects(watch.stop(), /not running/);

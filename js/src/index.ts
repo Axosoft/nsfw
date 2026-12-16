@@ -584,7 +584,8 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   gitignoreConfig,
   followFileSymlinks = false,
   maxQueuedEvents,
-  coalesceEvents = false
+  coalesceEvents = false,
+  sharedInotify = process.env.NSFW_LINUX_SHARED_INOTIFY !== '0'
 }: Partial<nsfw.Options> = {}): Promise<{ implementation: Implementation; context: PathContext }> {
   if (excludedPaths === undefined) {
     excludedPaths = [];
@@ -612,7 +613,9 @@ async function buildNSFW(watchPath: string, eventCallback: EventCallback, {
   if (typeof coalesceEvents !== 'boolean') {
     throw new TypeError('coalesceEvents must be a boolean.');
   }
-  const sharedInotify = process.env.NSFW_LINUX_SHARED_INOTIFY !== '0';
+  if (typeof sharedInotify !== 'boolean') {
+    throw new TypeError('sharedInotify must be a boolean.');
+  }
   const NSFW = await resolveBinding(nativeBinding);
 
   const errorCallback: NonNullable<nsfw.Options['errorCallback']> =
@@ -936,6 +939,13 @@ namespace nsfw {
      * See "Coalescing events" in the README.
      */
     coalesceEvents?: boolean;
+    /**
+     * On Linux and FreeBSD with native inotify, shares the process-wide inotify instance with other watchers
+     * instead of opening a private one for this watcher. Ignored on FreeBSD's legacy libinotify, which is
+     * always private, and on backends without inotify. See "Linux: inotify limits" in the README. Defaults to
+     * `process.env.NSFW_LINUX_SHARED_INOTIFY !== '0'`, read once when the watcher is created.
+     */
+    sharedInotify?: boolean;
   }
 
   /** The watcher class that nsfw's `.node` file exports. */

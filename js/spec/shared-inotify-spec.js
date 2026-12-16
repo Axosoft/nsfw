@@ -531,4 +531,47 @@ describe('Shared inotify watches', { skip: process.platform !== 'linux' }, funct
       noErrors(...alone, ...sharing);
     });
   });
+
+  describe('sharedInotify option', function() {
+    afterEach(function() {
+      delete process.env.NSFW_LINUX_SHARED_INOTIFY;
+    });
+
+    for (const file of [false, true]) {
+      const kind = file ? 'file' : 'directory';
+
+      it(`shares the instance of a ${kind} watcher with sharedInotify: true even under NSFW_LINUX_SHARED_INOTIFY=0`,
+        async function() {
+          const target = file ? inRoot('entry') : root;
+          if (file) await fsp.writeFile(target, '');
+          const first = await watching(root);
+          process.env.NSFW_LINUX_SHARED_INOTIFY = '0';
+          const second = await watching(target, { sharedInotify: true });
+          assert.strictEqual(countInstances(), 1);
+          await second.watch.stop();
+          await first.watch.stop();
+        });
+
+      it(`isolates a ${kind} watcher with sharedInotify: false even without NSFW_LINUX_SHARED_INOTIFY=0`,
+        async function() {
+          const target = file ? inRoot('entry') : root;
+          if (file) await fsp.writeFile(target, '');
+          const first = await watching(root);
+          const second = await watching(target, { sharedInotify: false });
+          assert.strictEqual(countInstances(), 2);
+          await second.watch.stop();
+          await first.watch.stop();
+        });
+    }
+
+    it('rejects a sharedInotify that is not a boolean', async function() {
+      for (const target of [root, inRoot('entry')]) {
+        if (target.endsWith('entry')) await fsp.writeFile(target, '');
+        for (const sharedInotify of [1, 'true', null]) {
+          await assert.rejects(() => nsfw(target, () => {}, { sharedInotify }),
+            /^TypeError: sharedInotify must be a boolean/, String(sharedInotify));
+        }
+      }
+    });
+  });
 });

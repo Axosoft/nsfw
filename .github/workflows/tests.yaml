@@ -155,7 +155,7 @@ jobs:
   prebuild-freebsd:
     name: "Prebuild (freebsd-x64)"
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
@@ -166,6 +166,7 @@ jobs:
           arch: x86_64
           sync: scp
           prepare: pkg install -y node22 npm-node22 gmake python3 gcc14
+          cache-after-prepare: true
           run: |
             set -e
             freebsd-version
@@ -581,6 +582,7 @@ jobs:
           sync: scp
           copyback: false
           prepare: pkg install -y node22 npm-node22
+          cache-after-prepare: true
           run: |
             freebsd-version
             # Some VM images ship libinotify through SSHFS. SCP keeps working after its removal.

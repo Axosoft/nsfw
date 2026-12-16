@@ -170,7 +170,7 @@ bool InotifyEventLoop::handleBuffer(char *buffer, ssize_t bytesRead, int &events
     // events that follow, so the tree may be missing directories and the watcher can't be trusted anymore. Check it
     // first, so it never completes a pending rename or reaches a handler.
     if (event->mask & (uint32_t)IN_Q_OVERFLOW) {
-      error = INOTIFY_QUEUE_OVERFLOW;
+      error = mSubscription.overflowError();
       break;
     }
     // So did the queue JavaScript takes events from: the delivery thread reports it, and the run ends without the

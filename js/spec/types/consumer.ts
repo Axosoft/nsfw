@@ -52,7 +52,7 @@ async function watch(): Promise<void> {
   await nsfw('/watched', () => {}, { nativeBinding: addon });
   await nsfw('/watched', () => {}, {
     errorCallback(error: Error, details) {
-      const { reason }: nsfw.WatchErrorDetails = details;
+      const { reason, lossSource }: nsfw.WatchErrorDetails = details;
       const classified: nsfw.WatchErrorReason = reason;
       switch (classified) {
         case 'root-changed':
@@ -65,11 +65,27 @@ async function watch(): Promise<void> {
           void unreachable;
         }
       }
+      if (lossSource !== undefined) {
+        switch (lossSource) {
+          case 'shared-inotify-queue':
+          case 'private-inotify-queue':
+          case 'inotify-subscription-queue':
+          case 'delivery-queue':
+            break;
+          default: {
+            const unreachable: never = lossSource;
+            void unreachable;
+          }
+        }
+      }
     }
   });
   // @ts-expect-error Only published reasons are accepted.
   const unknownReason: nsfw.WatchErrorReason = 'unknown';
   void unknownReason;
+  // @ts-expect-error Only published loss sources are accepted.
+  const unknownLossSource: nsfw.LossSource = 'unknown';
+  void unknownLossSource;
 
   const started: Promise<void> = watcher.start();
   await started;

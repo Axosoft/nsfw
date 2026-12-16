@@ -847,8 +847,23 @@ namespace nsfw {
 
   export type WatchErrorReason = 'root-changed' | 'events-lost' | 'backend-error';
 
+  /**
+   * Where an `'events-lost'` error originated. The inotify sources apply to Linux and native FreeBSD inotify.
+   * Unknown sources, other reasons and older native addons leave the field absent.
+   */
+  export type LossSource =
+    /** An actual kernel `IN_Q_OVERFLOW` from an inotify instance shared with other subscriptions. */
+    | 'shared-inotify-queue'
+    /** An actual kernel `IN_Q_OVERFLOW` from a private inotify instance, see `NSFW_LINUX_SHARED_INOTIFY`. */
+    | 'private-inotify-queue'
+    /** A shared or private subscription exceeded its userspace queue limit. The loss is local to that subscription. */
+    | 'inotify-subscription-queue'
+    /** The watcher's delivery queue exceeded `maxQueuedEvents` while events were waiting for JavaScript. */
+    | 'delivery-queue';
+
   export interface WatchErrorDetails {
     readonly reason: WatchErrorReason;
+    readonly lossSource?: LossSource;
   }
 
   export interface GitignoreConfig {

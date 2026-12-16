@@ -2561,7 +2561,7 @@ describe('Node Sentinel File Watcher', function() {
         await waitUntil(() => errors.length > 0, { message: 'No overflow error' });
         assert.ok(errors[0].error instanceof Error);
         assert.strictEqual(errors[0].error.message, QUEUE_OVERFLOW);
-        assert.deepStrictEqual(errors[0].details, { reason: 'events-lost' });
+        assert.deepStrictEqual(errors[0].details, { reason: 'events-lost', lossSource: 'delivery-queue' });
         // The thread was busy all along: the overflow dropped every batch with the run.
         assert.deepStrictEqual(events, []);
         await assert.rejects(watch.stop(), /not running/);

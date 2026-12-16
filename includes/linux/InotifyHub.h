@@ -34,8 +34,10 @@ inline const WatchError INOTIFY_QUEUE_OVERFLOW = {
 // only wakes for its own events.
 class InotifyHub {
 public:
-  // Null when the instance can't be had.
-  static std::shared_ptr<InotifyHub> create();
+  // Null when the instance can't be had. shared: whether this instance is meant to be published for other
+  // subscriptions to join, see InotifySubscription::create(); classifies a kernel overflow it sees, see
+  // overflowSource().
+  static std::shared_ptr<InotifyHub> create(bool shared);
 
   InotifyHub(const InotifyHub &) = delete;
   InotifyHub &operator=(const InotifyHub &) = delete;
@@ -44,9 +46,11 @@ public:
 private:
   friend class InotifySubscription;
 
-  InotifyHub();
+  explicit InotifyHub(bool shared);
   bool startThread();
   void work();
+  // Where to attribute a kernel IN_Q_OVERFLOW this instance reads, see InotifySubscription::queue().
+  LossSource overflowSource() const { return mShared ? LossSource::SHARED_INOTIFY_QUEUE : LossSource::PRIVATE_INOTIFY_QUEUE; }
   struct RegistrationBoundary {
     InotifyDispatch::Subscriber subscriber;
     int kernelDescriptor;
@@ -75,6 +79,9 @@ private:
   static constexpr uint32_t WATCH_FLAGS = IN_MASK_ADD | IN_ONLYDIR;
   static constexpr size_t READ_SIZE = 16 * 1024;
 
+  // Whether this instance is published for other subscriptions to join, as opposed to one kept private: by
+  // NSFW_LINUX_SHARED_INOTIFY=0, or always for a libinotify backend, see PRIVATE_LIBINOTIFY.
+  const bool mShared;
   FileDescriptor mKernel;
   // Has the thread look again at what it waits for, and stop.
   EventFd mWake;
@@ -131,6 +138,9 @@ public:
   static constexpr size_t UNKNOWN_QUEUE_SIZE = SIZE_MAX;
   bool queuedBytes(size_t &bytes, WatchError &error);
   static std::string readError(int error);
+  // The terminal events-lost error, once an overflow has been recorded: its lossSource, if any, reflects where
+  // that overflow was first recorded, see loseEvents().
+  WatchError overflowError();
   // Like read() on a non-blocking inotify descriptor: whole events, or -1 with errno set, EAGAIN when none is queued.
   ssize_t read(char *buffer, size_t size);
   // Readable while read() has something to return, an error included.
@@ -158,7 +168,10 @@ private:
   bool subscribe();
   ssize_t take(char *buffer, size_t size);
   void queue(int descriptor, const inotify_event &event, const char *name);
-  void loseEvents();
+  // source: where this loss comes from, absent for a synthetic marker raised by an allocation failure or an
+  // uncertain registration boundary, see WatchError.h. A later call, once mOverflowQueued is set, never
+  // overwrites the first cause.
+  void loseEvents(std::optional<LossSource> source = std::nullopt);
   bool append(const inotify_event &event, const char *name);
   size_t bufferedSize() const { return mQueue.size() - mHead; }
   size_t queuedSize() const { return bufferedSize() + (mPendingOverflow ? sizeof(inotify_event) : 0); }
@@ -178,6 +191,8 @@ private:
   size_t mLastEvent = NO_EVENT;
   size_t mQueuedEvents = 0;
   bool mOverflowQueued = false;
+  // Set alongside mOverflowQueued, see loseEvents(); nullopt once it is set from an unclassified cause.
+  std::optional<LossSource> mLossSource = std::nullopt;
   // A terminal marker after the buffered records, even if growing mQueue failed.
   bool mPendingOverflow = false;
   bool mReadable = false;

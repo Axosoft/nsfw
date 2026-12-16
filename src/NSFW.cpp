@@ -228,6 +228,16 @@ static const char *watchErrorReasonName(WatchErrorReason reason) {
   return "backend-error";
 }
 
+static const char *lossSourceName(LossSource source) {
+  switch (source) {
+    case LossSource::SHARED_INOTIFY_QUEUE: return "shared-inotify-queue";
+    case LossSource::PRIVATE_INOTIFY_QUEUE: return "private-inotify-queue";
+    case LossSource::INOTIFY_SUBSCRIPTION_QUEUE: return "inotify-subscription-queue";
+    case LossSource::DELIVERY_QUEUE: return "delivery-queue";
+  }
+  return "";
+}
+
 void NSFW::callRunJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *, RunDelivery *deliveryRaw) {
   std::unique_ptr<RunDelivery> delivery(deliveryRaw);
   // Torn down: the environment's cleanup hook has already stopped the run.
@@ -251,6 +261,7 @@ void NSFW::callRunJs(Napi::Env env, Napi::Function jsCallback, std::nullptr_t *,
   Napi::Value jsError = Napi::Error::New(env, delivery->error.message).Value();
   Napi::Object details = Napi::Object::New(env);
   details.Set("reason", watchErrorReasonName(delivery->error.reason));
+  if (delivery->error.lossSource) details.Set("lossSource", lossSourceName(*delivery->error.lossSource));
   jsCallback.Call({ jsError, details });
 }
 

@@ -81,14 +81,27 @@ Use `details.reason` to decide how to respond without matching the message:
   | `'events-lost'` | The system or nsfw detected that some changes could not be delivered. Restart the watcher and rescan what you track. |
   | `'backend-error'` | Another watcher failure occurred. Check the error for diagnostics. An older native addon that gives no reason also uses this value. |
 
-  The TypeScript declarations export `nsfw.WatchErrorDetails` and `nsfw.WatchErrorReason`. The latter is the
-  union of the three strings above. For example:
+  For `'events-lost'`, `details.lossSource` identifies the queue when its source is known. Linux and native FreeBSD
+  inotify can report the first three values. A FreeBSD build using libinotify leaves its own overflow unclassified.
+
+  | Loss source | Meaning |
+  | --- | --- |
+  | `'shared-inotify-queue'` | An actual kernel `IN_Q_OVERFLOW` from an instance shared with other subscriptions. Other watchers on the same instance may also report it. |
+  | `'private-inotify-queue'` | An actual kernel `IN_Q_OVERFLOW` from a private instance, see `NSFW_LINUX_SHARED_INOTIFY` below. |
+  | `'inotify-subscription-queue'` | A shared or private subscription exceeded its userspace queue limit. Other watchers on the same instance keep delivering events. |
+  | `'delivery-queue'` | The watcher's delivery queue exceeded `maxQueuedEvents` while events were waiting for JavaScript. Applies on every platform. |
+
+  Other errors, unknown loss sources and older native addons omit `lossSource`. Allocation failures and uncertain
+  registration boundaries can produce unclassified loss. Consumers can continue branching on `reason`.
+
+  The TypeScript declarations export `nsfw.WatchErrorDetails`, `nsfw.WatchErrorReason` and `nsfw.LossSource`. The
+  latter two are the unions of the strings in the tables above. For example:
 
   ```ts
   import nsfw = require('nsfw');
 
-  function onError(error: Error, { reason }: nsfw.WatchErrorDetails): void {
-    console.error(reason, error.message);
+  function onError(error: Error, { reason, lossSource }: nsfw.WatchErrorDetails): void {
+    console.error(reason, lossSource, error.message);
   }
 
   const options: Partial<nsfw.Options> = { errorCallback: onError };
@@ -237,9 +250,9 @@ queued and the ones in batches `eventCallback` hasn't returned from yet. Once th
 batches leave, it is delivered without waiting out `debounceMS`, so events only pile up when the thread doesn't keep
 up with a burst of changes, a checkout or a package install say, because it is busy or the batches are that large.
 One more overflows the queue: the watcher drops them, stops and calls `errorCallback` with
-`Event queue exceeded maxQueuedEvents, events were lost`, like an overflow of the system's own queue: restart the
-watcher and rescan what you track. A limit below what one native read can queue (a directory tree moved in on
-Linux, a full buffer on Windows) can overflow even while the thread is idle. Each event takes a few hundred bytes
+`Event queue exceeded maxQueuedEvents, events were lost` and `lossSource: 'delivery-queue'`, like an overflow of the
+system's own queue. Restart the watcher and rescan what you track. A limit below what one native read can queue
+(a directory tree moved in on Linux, a full buffer on Windows) can overflow even while the thread is idle. Each event takes a few hundred bytes
 natively. Default `1000000`; a positive integer. Only for a watched directory: a watched file keeps the default, and
 recovers from an overflow on its own, see [Watching a single file](#watching-a-single-file).
 - coalesceEvents: enables per-path coalescing for directory watchers. Defaults to `false`.
@@ -479,21 +492,25 @@ After raising the limit or excluding more, call `start()` again.
 
 The shared instance takes one slot against `fs.inotify.max_user_instances` and closes when its last watcher stops.
 If the kernel queue overflows (`fs.inotify.max_queued_events`), every active subscription with a registration in
-that instance receives a loss notification. A directory watcher stops and reports `events-lost` to `errorCallback`
-(or `root-changed` if its root has disappeared). A single-file watcher follows its existing recovery procedure
-and rechecks the file. A subscription whose own queue fills handles the loss independently.
+that instance receives a loss notification with `lossSource: 'shared-inotify-queue'`. A directory watcher stops and
+reports `events-lost` to `errorCallback` (or `root-changed` if its root has disappeared). A single-file watcher
+follows its existing recovery procedure and rechecks the file. A subscription whose own queue fills handles the loss
+independently and reports `lossSource: 'inotify-subscription-queue'` instead, see below.
 While a watcher is starting, an overflow after the last queue drain before registration can also reach its
 error callback, even if the kernel dropped every event for its directory. A watcher that starts after the
 overflow was drained can receive events normally. If the system denies the queue-size query and sustained
-traffic prevents a watcher from determining which events preceded a change to its watches, that watcher reports loss.
+traffic prevents a watcher from determining which events preceded a change to its watches, that watcher reports loss
+without a `lossSource`, since the boundary it lost events across can't be told apart from a kernel overflow.
 NSFW uses the operating system's event limit for each subscription queue. If
 `/proc/sys/fs/inotify/max_queued_events` is unavailable, the local limit is 16,384 events. A stalled watcher
-that exceeds this limit reports `events-lost` while other subscriptions continue draining.
+that exceeds this limit reports `events-lost` with `lossSource: 'inotify-subscription-queue'` while other
+subscriptions continue draining.
 
 To isolate a watcher, set `NSFW_LINUX_SHARED_INOTIFY=0` before creating it. Each watcher created with this setting
-gets its own inotify instance and kernel queue. This can help diagnose queue pressure or a slow filesystem where
-registering one directory holds up event dispatch for other watchers. Unset the variable to share subsequent
-watchers again. Loading separate copies of the native addon also gives each copy its own instance.
+gets its own inotify instance and kernel queue, so a kernel overflow of it reports `lossSource:
+'private-inotify-queue'` instead of `'shared-inotify-queue'`. This can help diagnose queue pressure or a slow
+filesystem where registering one directory holds up event dispatch for other watchers. Unset the variable to share
+subsequent watchers again. Loading separate copies of the native addon also gives each copy its own instance.
 
 ## Installation
 ```sh
